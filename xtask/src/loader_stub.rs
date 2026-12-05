@@ -541,6 +541,48 @@ mod tests {
         image
     }
 
+    /// 最小 x86_64 骨架：可执行段后留 0xc00 字节文件填充，
+    /// 入口是 `mov rdi, rsp; call rel32`（Debian glibc loader 的真实形状）。
+    fn synthetic_x86_64() -> Vec<u8> {
+        let mut image = vec![0u8; 0x1100];
+        image[..4].copy_from_slice(b"\x7fELF");
+        image[4] = 2;
+        image[5] = 1;
+        image[6] = 1;
+        put16(&mut image, 16, 3); // ET_DYN
+        put16(&mut image, 18, 62); // EM_X86_64
+        put32(&mut image, 20, 1);
+        put64(&mut image, 24, 0x200); // e_entry
+        put64(&mut image, 32, EHDR as u64);
+        put16(&mut image, 52, EHDR as u16);
+        put16(&mut image, 54, PHDR as u16);
+        put16(&mut image, 56, 2); // phnum
+        // LOAD R|E: file [0, 0x400) @ vaddr 0
+        put32(&mut image, 64, PT_LOAD);
+        put32(&mut image, 68, 4 | PF_X);
+        put64(&mut image, 96, 0x400);
+        put64(&mut image, 104, 0x400);
+        put64(&mut image, 112, 0x10000);
+        // LOAD RW: file [0x1000, 0x1100) @ vaddr 0x11000
+        let second = EHDR + PHDR;
+        put32(&mut image, second, PT_LOAD);
+        put32(&mut image, second + 4, 6);
+        put64(&mut image, second + 8, 0x1000);
+        put64(&mut image, second + 16, 0x11000);
+        put64(&mut image, second + 32, 0x100);
+        put64(&mut image, second + 40, 0x100);
+        put64(&mut image, second + 48, 0x10000);
+        image[0x200..0x208].copy_from_slice(&[0x48, 0x89, 0xe7, 0xe8, 0, 0, 0, 0]);
+        image
+    }
+
+    /// `e9 rel32` 指令的目标地址。
+    fn jump_target(out: &[u8], at: usize) -> u64 {
+        assert_eq!(out[at], 0xe9, "expected a rel32 jump at {at:#x}");
+        let rel = i32::from_le_bytes(out[at + 1..at + 5].try_into().unwrap());
+        (at as i64 + 5 + rel as i64) as u64
+    }
+
     /// `b` 指令的目标地址。
     fn branch_target(word: u32, pc: u64) -> u64 {
         let delta = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
@@ -594,6 +636,52 @@ mod tests {
     #[test]
     fn second_injection_is_rejected() {
         let (once, _) = inject(&synthetic()).unwrap();
+        assert!(inject(&once).is_err());
+    }
+
+    #[test]
+    fn x86_64_entry_becomes_a_jump_and_grows_only_the_exec_segment() {
+        let image = synthetic_x86_64();
+        let (out, inj) = inject(&image).unwrap();
+        assert_eq!(inj.kind, "x86_64");
+        assert_eq!(inj.consumed, 8);
+        assert_eq!(inj.original_entry, 0x200);
+        assert_eq!(&out[24..32], &image[24..32], "e_entry 字段必须逐字节不变");
+        assert_eq!(jump_target(&out, 0x200), inj.stub_start);
+        // 被覆盖的 8 字节里，`e9 rel32` 之外全部补成 `nop`
+        assert_eq!(&out[0x205..0x208], &[0x90, 0x90, 0x90]);
+        // 只推可执行段的 filesz/memsz，其余 phdr 字节不动
+        assert_eq!(&out[64..64 + 32], &image[64..64 + 32]);
+        assert_eq!(
+            &out[64 + PHDR..64 + 2 * PHDR],
+            &image[64 + PHDR..64 + 2 * PHDR]
+        );
+        let exec_filesz = u64_at(&out, 64 + 32);
+        assert_eq!(inj.filesz, (0x400, exec_filesz));
+        assert_eq!(exec_filesz, inj.stub_start + inj.size);
+        assert!(exec_filesz > 0x400);
+    }
+
+    #[test]
+    fn x86_64_replay_keeps_the_moved_call_in_range() {
+        let image = synthetic_x86_64();
+        let (out, inj) = inject(&image).unwrap();
+        let replay = inj.replay_start as usize;
+        // 搬移的 `mov rdi, rsp` 原样保留，`call rel32` 按「原入口 - 新位置」平移。
+        assert_eq!(&out[replay..replay + 4], &[0x48, 0x89, 0xe7, 0xe8]);
+        let want = 0x200i64 - inj.replay_start as i64;
+        let got = i32::from_le_bytes(out[replay + 4..replay + 8].try_into().unwrap());
+        assert_eq!(i64::from(got), want);
+        // 尾巴：`jmp e_entry + consumed`
+        assert_eq!(jump_target(&out, replay + 8), 0x208);
+        // stub 内的 replay 跳点被改成指向搬移区
+        let patch = inj.stub_start as usize + X86_64_REPLAY_PATCH;
+        assert_eq!(jump_target(&out, patch), inj.replay_start);
+    }
+
+    #[test]
+    fn x86_64_second_injection_is_rejected() {
+        let (once, _) = inject(&synthetic_x86_64()).unwrap();
         assert!(inject(&once).is_err());
     }
 }
