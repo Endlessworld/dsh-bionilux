@@ -1,6 +1,12 @@
 #!/bin/sh
 # Android-only preparation for a Debian rootfs, run after prepare-rootfs.sh.
 #
+# This is the device-side variant: it runs dpkg-divert and the adapter through
+# the launcher, from inside a guest.  The published rootfs no longer needs it --
+# the release build runs `prepare-rootfs.sh --android`, which records the same
+# diversion on the host, at build time.  Keep this one for rootfs images that
+# are prepared after they reach a device.
+#
 # libc-bin's dpkg trigger runs /usr/sbin/ldconfig, which is a static binary and
 # therefore outside preload control.  On an unprivileged Android app, `-r /`
 # makes it write the host's read-only /etc.  This script installs a local dpkg
@@ -73,8 +79,10 @@ distrib=$rootfs/usr/sbin/ldconfig.distrib
 # between dpkg versions.  An empty owner with the original truename means the
 # file is not diverted; LOCAL with our target is the diversion this script
 # owns.  Anything else belongs to a package or another local rule.
-owner=$(guest /usr/bin/dpkg-divert --listpackage /usr/sbin/ldconfig 2>/dev/null || true)
-truename=$(guest /usr/bin/dpkg-divert --truename /usr/sbin/ldconfig 2>/dev/null || true)
+owner=$(guest /usr/bin/dpkg-divert --listpackage /usr/sbin/ldconfig) \
+    || die 'cannot read the ldconfig diversion owner'
+truename=$(guest /usr/bin/dpkg-divert --truename /usr/sbin/ldconfig) \
+    || die 'cannot read the ldconfig diversion target'
 
 if [ -z "$owner" ]; then
     case $truename in
@@ -104,19 +112,15 @@ cp "$adapter" "$tmp" || die 'cannot copy the adapter'
 chmod 0755 "$tmp" || die 'cannot make the adapter executable'
 mv -f "$tmp" "$ldconfig" || { rm -f "$tmp"; die 'cannot install the adapter'; }
 
-if ! guest /usr/sbin/ldconfig.distrib --version >/dev/null 2>&1; then
-    die 'the diverted ldconfig does not run inside the guest'
-fi
+guest /usr/sbin/ldconfig.distrib --version >/dev/null \
+    || die "the diverted ldconfig failed (exit $?)"
 
 # Build the cache now.  Package triggers rebuild it later; doing it here proves
 # the adapter works on this rootfs and leaves a usable cache after install.
-if ! guest /usr/sbin/ldconfig; then
-    die 'the ldconfig adapter failed to build the guest cache'
-fi
+guest /usr/sbin/ldconfig || die "the ldconfig adapter failed to build the guest cache (exit $?)"
 cache=$rootfs/etc/ld.so.cache
 [ -s "$cache" ] || die "no cache was written to $cache"
-if ! guest /usr/sbin/ldconfig -p >/dev/null; then
-    die 'the guest cache cannot be read back by ldconfig -p'
-fi
+guest /usr/sbin/ldconfig -p >/dev/null \
+    || die "the guest cache cannot be read back by ldconfig -p (exit $?)"
 
 printf 'ldconfig adapter installed; guest cache is %s bytes\n' "$(wc -c < "$cache")"

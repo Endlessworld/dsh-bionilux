@@ -74,4 +74,5 @@ SOURCES
 fi
 # Both normal and fallback paths retain APT Release signatures and package hashes.
 # Logs/source overrides stay under target; no global file rewrite or cleanup.
-sudo timeout --signal=TERM --kill-after=15s 600s apt-get     "${common[@]}" "${sources[@]}" install --no-install-recommends -y "$@"
+sudo timeout --signal=TERM --kill-after=15s 240s apt-get "${common[@]}" "${sources[@]}" install --no-install-recommends -y --download-only "$@"
+sudo timeout --signal=TERM --kill-after=15s 420s apt-get "${common[@]}" "${sources[@]}" install --no-install-recommends -y "$@"

@@ -3,6 +3,8 @@
 //! 这里不是发布流水线的重写：tar.xz 打包、`linux-release.json` 与校验和仍由 CI 的
 //! `scripts/build_release_manifest.py` 负责。
 
+mod loader_stub;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,7 +65,14 @@ fn run() -> Result<(), String> {
             let abi = abi_arg(rest)?;
             let rootfs = value_arg(rest, "--rootfs")?;
             let out = value_arg(rest, "--out").unwrap_or_else(|_| ".bionilux-loader".into());
-            loader(&abi, Path::new(&rootfs), Path::new(&out))
+            let stub = if rest.iter().any(|arg| arg == "--no-stub") {
+                StubMode::Skip
+            } else if rest.iter().any(|arg| arg == "--stub") {
+                StubMode::Require
+            } else {
+                StubMode::Auto
+            };
+            loader(&abi, Path::new(&rootfs), Path::new(&out), stub)
         }
         "all" => {
             let abi = abi_arg(rest)?;
@@ -79,7 +88,7 @@ fn run() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage:\n  cargo xtask build   --abi <aarch64|x86_64> [--debug]\n  cargo xtask backend --abi <aarch64|x86_64>\n  cargo xtask loader  --abi <aarch64|x86_64> --rootfs <dir> [--out <dir>]\n  cargo xtask all     --abi <aarch64|x86_64>".into()
+    "usage:\n  cargo xtask build   --abi <aarch64|x86_64> [--debug]\n  cargo xtask backend --abi <aarch64|x86_64>\n  cargo xtask loader  --abi <aarch64|x86_64> --rootfs <dir> [--out <dir>] [--no-stub|--stub]\n  cargo xtask all     --abi <aarch64|x86_64>".into()
 }
 
 fn abi_arg(args: &[String]) -> Result<Abi, String> {
@@ -206,13 +215,55 @@ fn backend(abi: &Abi) -> Result<(), String> {
     Ok(())
 }
 
-fn loader(abi: &Abi, rootfs: &Path, out: &Path) -> Result<(), String> {
+/// 是否给 loader 打入口热补丁。
+#[derive(Clone, Copy)]
+enum StubMode {
+    /// 按 ABI 决定：aarch64 打桩；未实现的 ABI 原样复制并提示。
+    Auto,
+    /// 显式 `--stub`：未实现就是错。
+    Require,
+    /// `--no-stub`：原样复制。
+    Skip,
+}
+
+fn loader(abi: &Abi, rootfs: &Path, out: &Path, stub: StubMode) -> Result<(), String> {
     let source = rootfs.join(abi.debian_loader.trim_start_matches('/'));
     let target = out.join(abi.jni_abi).join("libbionilux-loader.so");
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    copy(&source, &target)?;
+    let patch = match stub {
+        StubMode::Skip => false,
+        StubMode::Require => true,
+        // 两个 ABI 都已实现，默认注入。
+        StubMode::Auto => true,
+    };
+    if !patch {
+        copy(&source, &target)?;
+        println!("loader: {} (no stub)", target.display());
+        return Ok(());
+    }
+    let inj = loader_stub::copy_and_inject(&source, &target)?;
+    make_executable(&target)?;
+    let [a, b, c, d] = inj.orig;
+    println!("orig[4] = {a:02x} {b:02x} {c:02x} {d:02x}");
+    println!(
+        "stub_start = {:#x} (+{:#x} @ file {:#x})",
+        inj.stub_start, inj.size, inj.offset
+    );
+    println!(
+        "replay_start = {:#x} (resume branch @ {:#x} -> e_entry+{})",
+        inj.replay_start, inj.replay_branch, inj.consumed
+    );
+    let entry_jump = if inj.kind == "x86_64" { "jmp" } else { "b" };
+    println!(
+        "e_entry = {:#x} (unchanged) now starts with `{entry_jump} {:#x}` [{}]",
+        inj.original_entry, inj.stub_start, inj.kind
+    );
+    println!(
+        "exec PT_LOAD p_filesz {:#x} -> {:#x}",
+        inj.filesz.0, inj.filesz.1
+    );
     println!("loader: {}", target.display());
     Ok(())
 }
@@ -264,5 +315,27 @@ fn run_command(mut command: Command) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{:?} exited with {status}", command.get_program()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_stub_copies_bytes_verbatim() {
+        let base = std::env::temp_dir().join(format!("xtask-no-stub-{}", std::process::id()));
+        let rootfs = base.join("rootfs");
+        let out = base.join("out");
+        let source = rootfs.join("lib/ld-linux-aarch64.so.1");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let bytes: Vec<u8> = (0..=255u8).chain(*b"\x7fELF").collect();
+        fs::write(&source, &bytes).unwrap();
+
+        loader(&ABIS[0], &rootfs, &out, StubMode::Skip).unwrap();
+
+        let target = out.join("arm64-v8a/libbionilux-loader.so");
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&base);
     }
 }

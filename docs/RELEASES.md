@@ -34,7 +34,7 @@
 {
   "schemaVersion": 1,
   "version": "0.5.0",
-  "minMobileVersion": "0.14.0",
+  "minMobileVersion": "0.0.0",
   "runtimes": [{
     "id": "debian-minimal",
     "label": "Debian 13 (trixie) for ARM64",

@@ -33,7 +33,7 @@ env:
   # Official SHASUMS256.txt for v24.22.0, checked 2026-10-21.
   NODE_ARCHIVE_SHA256_ARM64: fef00bb4d36e1c50104a9775a10359beee98f162b4104dd12472c75065c6a143
   NODE_ARCHIVE_SHA256_X64: cc2f601cee82d9a5a233302fe307abc600727035fd7d2c3a3571755989e95008
-  MIN_MOBILE_VERSION: 0.14.0
+  MIN_MOBILE_VERSION: 0.0.0
 
 
 jobs:
@@ -343,13 +343,26 @@ jobs:
           fi
           sudo rm -f "$rootfs/etc/resolv.conf" "$rootfs/etc/machine-id" "$rootfs/var/lib/dbus/machine-id"
           sudo rm -rf "$rootfs/var/lib/apt/lists/"* "$rootfs/var/cache/apt/archives/"*
+          # apt 的二进制索引缓存（pkgcache.bin / srcpkgcache.bin）是构建产物，不进发布归档。
+          sudo rm -f "$rootfs/var/cache/apt/"*.bin
           # The APK ships this loader in jniLibs. An app process on targetSdk
           # >= 29 cannot execve its own data directory, so the copy the guest
           # runs has to live where SELinux labels it apk_data_file.
-          sudo install -m 755 "$rootfs$DEBIAN_LOADER" \
+          #
+          # 必须经 `cargo xtask loader`：它会把 SIGSYS 入口 stub 注入 loader，
+          # 让 glibc 在 app 的 seccomp 沙箱里活过启动期（见 docs/ROOTFS.md）。
+          # 直接拷 rootfs 里的 loader 会把没有保护的版本发出去——实测原版在
+          # app 域内装载 glibc 程序就 SIGSYS（RC=159），打桩后 RC=0。
+          cargo xtask loader --abi "$ARCH" --rootfs "$rootfs" --out "$RUNNER_TEMP/loader"
+          sudo install -m 755 "$RUNNER_TEMP/loader/"*/libbionilux-loader.so \
             "$stage/bionilux-loader-$ARCH.so"
           sudo sh scripts/prepare-rootfs.sh --rootfs "$rootfs" --relative-links
-          sudo sh scripts/prepare-rootfs.sh --rootfs "$rootfs" --relative-links --verify
+          # 发布 rootfs 必须在构建期就带上 Android 专有的 ldconfig divert：
+          # libc-bin 的 dpkg trigger 会执行静态的 /usr/sbin/ldconfig，preload 管
+          # 不住它，而在 app 里 `apt-get install` 时它会去写宿主只读的 /etc。
+          # 消费方从不跑设备端补跑脚本，所以只能在打包前做一次。
+          sudo sh scripts/prepare-rootfs.sh --rootfs "$rootfs" --android
+          sudo sh scripts/prepare-rootfs.sh --rootfs "$rootfs" --relative-links --verify --android
           sudo tar --sort=name --mtime="@$source_date_epoch" --owner=0 --group=0 --numeric-owner \
             --hard-dereference --exclude='./dev/*' \
             --xattrs --xattrs-include='*' --acls -cJf "$stage/debian-minimal-$ARCH.tar.xz" \
@@ -357,6 +370,13 @@ jobs:
           sudo chmod 644 "$stage/debian-minimal-$ARCH.tar.xz"
           tar -tJf "$stage/debian-minimal-$ARCH.tar.xz" | grep '^\./etc/os-release$' > /dev/null
           tar -tJf "$stage/debian-minimal-$ARCH.tar.xz" | grep '^\./usr/bin/apt-get$' > /dev/null
+          # 先落成清单文件再 grep：避免 grep -q 提前退出把 tar 打成 SIGPIPE，
+          # 在 pipefail 下反而让这条断言永远通过。
+          tar -tJf "$stage/debian-minimal-$ARCH.tar.xz" > "$GITHUB_WORKSPACE/target/debian-minimal-$ARCH.list"
+          if grep -qE 'pkgcache\.bin$' "$GITHUB_WORKSPACE/target/debian-minimal-$ARCH.list"; then
+            echo "rootfs 归档里不该出现 apt 二进制索引缓存（pkgcache.bin / srcpkgcache.bin）" >&2
+            exit 1
+          fi
       - name: Download and package the pinned official glibc Node.js runtime
         env:
           ARCH: ${{ matrix.architecture }}

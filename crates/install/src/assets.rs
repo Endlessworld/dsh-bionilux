@@ -137,10 +137,33 @@ fn is_plain_file_name(name: &str) -> bool {
 
 const DOWNLOAD_ATTEMPTS: usize = 4;
 
+/// 单趟传输的失败分类：网络/IO、408、429、5xx 值得再试；其它 4xx 重试也不会变。
+enum TransferError {
+    Retry(String),
+    Fatal(String),
+}
+
+impl TransferError {
+    /// 状态码决定能否重试；文案带上状态码，不让「已尝试 N 次」盖掉真正原因。
+    fn from_status(code: u16, message: String) -> Self {
+        if code == 408 || code == 429 || (500..600).contains(&code) {
+            Self::Retry(message)
+        } else {
+            Self::Fatal(message)
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Retry(message) | Self::Fatal(message) => message,
+        }
+    }
+}
+
 /// 下载 + 校验（断点续传 + 重试）；返回最终落盘路径。
 ///
 /// 网络中断不再等于安装失败：`.part` 临时文件跨尝试保留，用 `Range` 接着下；
-/// 只有内容校验失败才丢弃重来（此时继续用坏字节没有意义）。
+/// 4xx（除 408/429）不可能成功，立即失败；内容校验失败也不再重下——字节已坏，再下也是白费。
 ///
 /// `progress` 每约 1 MiB 回调一次；`cancelled` 返回 true 时中止并丢掉临时文件。
 pub fn download_verified<P, C>(
@@ -158,6 +181,28 @@ where
 
     let part = dest_dir.join(format!(".{}.part", spec.sha256));
     let final_path = dest_dir.join(&spec.name);
+    download_attempts(
+        &part,
+        &final_path,
+        spec,
+        || download_part(spec, &part, &progress, &cancelled),
+        &cancelled,
+    )?;
+    Ok(final_path)
+}
+
+/// 重试循环：网络类错误保留 `.part` 供下次续传；不可重试的错误与校验失败直接返回。
+fn download_attempts<D, C>(
+    part: &Path,
+    final_path: &Path,
+    spec: &AssetSpec,
+    transfer: D,
+    cancelled: &C,
+) -> Result<(), String>
+where
+    D: Fn() -> Result<(), TransferError>,
+    C: Fn() -> bool,
+{
     let mut last = String::new();
 
     for attempt in 0..DOWNLOAD_ATTEMPTS {
@@ -165,37 +210,45 @@ where
             // 退避期间也能取消：分片睡，避免用户点取消后还要等满一轮
             for _ in 0..attempt * 2 {
                 if cancelled() {
-                    let _ = fs::remove_file(&part);
+                    let _ = fs::remove_file(part);
                     return Err("下载已取消".into());
                 }
                 std::thread::sleep(Duration::from_millis(1500));
             }
         }
-        match download_part(spec, &part, &progress, &cancelled) {
-            Ok(()) => match verify_part(&part, spec) {
+        match transfer() {
+            Ok(()) => match verify_part(part, spec) {
                 Ok(()) => {
-                    fs::remove_file(&final_path).ok();
-                    fs::rename(&part, &final_path).map_err(|e| format!("资产落位失败: {e}"))?;
-                    return Ok(final_path);
+                    fs::remove_file(final_path).ok();
+                    fs::rename(part, final_path).map_err(|e| format!("资产落位失败: {e}"))?;
+                    return Ok(());
                 }
                 Err(error) => {
-                    // 字节已坏，续传没有意义
-                    last = error;
-                    let _ = fs::remove_file(&part);
-                }
-            },
-            Err(error) => {
-                if error == "下载已取消" {
-                    let _ = fs::remove_file(&part);
+                    // 字节已坏，续传或重下都只会得到同一份坏字节：直接失败，坏 part 不留
+                    let _ = fs::remove_file(part);
                     return Err(error);
                 }
-                last = error;
+            },
+            Err(TransferError::Fatal(error)) => {
+                if error == "下载已取消" {
+                    let _ = fs::remove_file(part);
+                }
+                return Err(error);
             }
+            Err(TransferError::Retry(error)) => last = error,
         }
     }
 
+    // 临时文件是不是真的留下了，决定这句话该不该说：连阶段断开的失败
+    // 一行字节都没写过，声称「重试会续传」只会把人带到错的方向。
+    let kept = part.is_file();
     Err(format!(
-        "{last}（已尝试 {DOWNLOAD_ATTEMPTS} 次；临时文件保留，重试会续传）"
+        "{last}（已尝试 {DOWNLOAD_ATTEMPTS} 次；{}）",
+        if kept {
+            "临时文件已保留，重试会续传"
+        } else {
+            "没有留下可续传的临时文件"
+        }
     ))
 }
 
@@ -205,7 +258,7 @@ fn download_part<P, C>(
     part: &Path,
     progress: &P,
     cancelled: &C,
-) -> Result<(), String>
+) -> Result<(), TransferError>
 where
     P: Fn(u64, Option<u64>),
     C: Fn() -> bool,
@@ -227,11 +280,19 @@ where
         .build();
 
     let range = (have > 0).then_some(have);
-    let response = fetch_following_redirects(&agent, &spec.url, cancelled, range)?;
-    let status = response.status();
+    let mut response = fetch_following_redirects(&agent, &spec.url, cancelled, range)?;
+    // 只有 206 才算续传，且 Content-Range 必须正好接在本地已有字节之后；错位的字节不能 append。
+    let mut resuming = range.is_some() && response.status() == 206;
+    if resuming
+        && let Err(reason) = resume_verdict(response.header("content-range"), have, spec.size)
+    {
+        eprintln!("续传不可用（{reason}）；改为从头下载");
+        drop(response);
+        response = fetch_following_redirects(&agent, &spec.url, cancelled, None)?;
+        resuming = false;
+    }
     // 服务端不认 Range（回 200 而不是 206）时只能从头覆盖写
-    let resuming = range.is_some() && status == 206;
-    if range.is_some() && !resuming {
+    if !resuming {
         have = 0;
     }
 
@@ -242,28 +303,31 @@ where
         .append(resuming)
         .truncate(!resuming)
         .open(part)
-        .map_err(|e| format!("创建临时文件失败: {e}"))?;
+        .map_err(|e| TransferError::Retry(format!("创建临时文件失败: {e}")))?;
     let mut buffer = vec![0u8; 128 * 1024];
     let mut received = have;
     let mut last_report = have;
 
     loop {
         if cancelled() {
-            return Err("下载已取消".into());
+            return Err(TransferError::Fatal("下载已取消".into()));
         }
         let read = reader
             .read(&mut buffer)
-            .map_err(|e| format!("读取下载流失败: {e}"))?;
+            .map_err(|e| TransferError::Retry(format!("读取下载流失败: {e}")))?;
         if read == 0 {
             break;
         }
         received += read as u64;
         if received > spec.size {
             let _ = fs::remove_file(part);
-            return Err(format!("下载体量超过清单声明（>{}）", spec.size));
+            return Err(TransferError::Fatal(format!(
+                "下载体量超过清单声明（>{}）",
+                spec.size
+            )));
         }
         file.write_all(&buffer[..read])
-            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+            .map_err(|e| TransferError::Retry(format!("写入临时文件失败: {e}")))?;
         if received - last_report >= 1024 * 1024 {
             last_report = received;
             progress(received, Some(spec.size));
@@ -273,9 +337,44 @@ where
     progress(received, Some(spec.size));
 
     if received != spec.size {
-        return Err(format!("字节数不符：清单 {}，实际 {received}", spec.size));
+        return Err(TransferError::Retry(format!(
+            "字节数不符：清单 {}，实际 {received}",
+            spec.size
+        )));
     }
     Ok(())
+}
+
+/// 续传判定：`Content-Range: bytes <start>-<end>/<total>` 必须从 `have` 开始、总量等于清单。
+/// 对不上（含头缺失/无法解析）就不能 append，否则错位的字节永久留在临时文件里。
+fn resume_verdict(header: Option<&str>, have: u64, total: u64) -> Result<(), String> {
+    let Some(value) = header else {
+        return Err("服务端回 206 但缺少 Content-Range".into());
+    };
+    let Some((start, end, length)) = parse_content_range(value) else {
+        return Err(format!("无法解析 Content-Range: {value}"));
+    };
+    if start != have {
+        return Err(format!("服务端从第 {start} 字节续传，本地只有 {have} 字节"));
+    }
+    if length != total {
+        return Err(format!("服务端总量 {length}，清单 {total}"));
+    }
+    if end < start {
+        return Err(format!("Content-Range 区间倒置: {value}"));
+    }
+    Ok(())
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, length) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        length.trim().parse().ok()?,
+    ))
 }
 
 /// 从磁盘整份重算 sha256（续传跨了多次请求，无法边下边算），返回错误时调用方丢弃临时文件。
@@ -318,7 +417,8 @@ pub fn fetch_bytes(url: &str, max: u64) -> Result<Vec<u8>, String> {
         .timeout_read(Duration::from_secs(60))
         .redirects(0)
         .build();
-    let response = fetch_following_redirects(&agent, url, &|| false, None)?;
+    let response =
+        fetch_following_redirects(&agent, url, &|| false, None).map_err(TransferError::message)?;
     let status = response.status();
     let mut reader = response.into_reader();
     let mut body = Vec::new();
@@ -346,15 +446,15 @@ fn fetch_following_redirects<C>(
     url: &str,
     cancelled: &C,
     range: Option<u64>,
-) -> Result<ureq::Response, String>
+) -> Result<ureq::Response, TransferError>
 where
     C: Fn() -> bool,
 {
-    url_verdict(url)?;
+    url_verdict(url).map_err(TransferError::Fatal)?;
     let mut current = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         if cancelled() {
-            return Err("下载已取消".into());
+            return Err(TransferError::Fatal("下载已取消".into()));
         }
         let request = agent.get(&current);
         let request = match range {
@@ -368,9 +468,10 @@ where
                 if (300..400).contains(&response.status()) {
                     let location = response
                         .header("location")
-                        .ok_or_else(|| format!("跳转 {} 缺少 location", response.status()))?;
-                    current = resolve_location(&current, location)?;
-                    hop_verdict(&current)?;
+                        .ok_or_else(|| format!("跳转 {} 缺少 location", response.status()))
+                        .map_err(TransferError::Fatal)?;
+                    current = resolve_location(&current, location).map_err(TransferError::Fatal)?;
+                    hop_verdict(&current).map_err(TransferError::Fatal)?;
                     continue;
                 }
                 return Ok(response);
@@ -378,14 +479,30 @@ where
             Err(ureq::Error::Status(code, response)) if (300..400).contains(&code) => {
                 let location = response
                     .header("location")
-                    .ok_or_else(|| format!("跳转 {code} 缺少 location"))?;
-                current = resolve_location(&current, location)?;
-                hop_verdict(&current)?;
+                    .ok_or_else(|| format!("跳转 {code} 缺少 location"))
+                    .map_err(TransferError::Fatal)?;
+                current = resolve_location(&current, location).map_err(TransferError::Fatal)?;
+                hop_verdict(&current).map_err(TransferError::Fatal)?;
             }
-            Err(error) => return Err(format!("下载失败: {error}")),
+            // 状态码要单独留痕：404 这类重试没有任何意义，别被「已尝试 N 次」盖掉
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(TransferError::from_status(
+                    code,
+                    format!("下载失败: HTTP {code}（{current}）"),
+                ));
+            }
+            // 网络类错误要把当时的跳地址带上：资产经过 GitHub → CDN 多跳，
+            // 只说「Network Error」就无法判断是哪个 host 断了。
+            Err(error) => {
+                return Err(TransferError::Retry(format!(
+                    "下载失败（{current}）: {error}"
+                )));
+            }
         }
     }
-    Err(format!("跳转次数超过 {MAX_REDIRECTS} 次"))
+    Err(TransferError::Fatal(format!(
+        "跳转次数超过 {MAX_REDIRECTS} 次"
+    )))
 }
 
 const MAX_REDIRECTS: usize = 5;
@@ -524,5 +641,112 @@ mod tests {
             "body: {}",
             &text[..text.len().min(200)]
         );
+    }
+
+    #[test]
+    fn resumes_only_on_matching_content_range() {
+        // 正常续传：区间从本地已有字节开始，总量等于清单
+        assert!(resume_verdict(Some("bytes 100-1023/1024"), 100, 1024).is_ok());
+        // 偏移不符：错位的字节 append 进去只会得到永远校验不过的 part
+        assert!(resume_verdict(Some("bytes 0-1023/1024"), 100, 1024).is_err());
+        assert!(resume_verdict(Some("bytes 200-1023/1024"), 100, 1024).is_err());
+        // 总量不符：清单和响应不是同一份资产
+        assert!(resume_verdict(Some("bytes 100-2047/2048"), 100, 1024).is_err());
+        // 头缺失或无法解析：一律按不可续传处理
+        assert!(resume_verdict(None, 100, 1024).is_err());
+        assert!(resume_verdict(Some("bytes */1024"), 100, 1024).is_err());
+        assert!(resume_verdict(Some("bytes 100-1023/*"), 100, 1024).is_err());
+        assert!(resume_verdict(Some("items 100-1023/1024"), 100, 1024).is_err());
+    }
+
+    #[test]
+    fn retries_only_transient_statuses() {
+        for code in [408, 429, 500, 503, 599] {
+            assert!(
+                matches!(
+                    TransferError::from_status(code, String::new()),
+                    TransferError::Retry(_)
+                ),
+                "{code} 应该可重试"
+            );
+        }
+        for code in [400, 401, 403, 404, 410] {
+            assert!(
+                matches!(
+                    TransferError::from_status(code, String::new()),
+                    TransferError::Fatal(_)
+                ),
+                "{code} 不该重试"
+            );
+        }
+    }
+
+    /// 测试用的临时目录（不引入 tempfile 依赖）。
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bionilux-assets-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn gives_up_after_one_request_on_404() {
+        let dir = temp_dir("404");
+        let part = dir.join(".part");
+        let final_path = dir.join("rootfs-arm64.tar.xz");
+        let target = spec(URL, SHA, 1024, "rootfs-arm64.tar.xz");
+        let calls = std::cell::Cell::new(0);
+
+        let error = download_attempts(
+            &part,
+            &final_path,
+            &target,
+            || {
+                calls.set(calls.get() + 1);
+                Err(TransferError::from_status(
+                    404,
+                    format!("下载失败: HTTP 404（{URL}）"),
+                ))
+            },
+            &|| false,
+        )
+        .unwrap_err();
+
+        assert_eq!(calls.get(), 1, "404 只该请求一次");
+        assert!(error.contains("404"), "文案要点明状态码: {error}");
+        assert!(
+            !error.contains("已尝试"),
+            "状态码不该被重试次数盖掉: {error}"
+        );
+        assert!(!final_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drops_part_when_checksum_fails() {
+        let dir = temp_dir("bad-sha");
+        let part = dir.join(".part");
+        // 长度对上了但内容不是清单里的那份：重下没有意义，坏 part 必须删掉
+        fs::write(&part, [0u8; 8]).expect("write part");
+        let target = spec(URL, SHA, 8, "rootfs-arm64.tar.xz");
+        let calls = std::cell::Cell::new(0);
+
+        let error = download_attempts(
+            &part,
+            &dir.join("rootfs-arm64.tar.xz"),
+            &target,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+            &|| false,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("SHA-256"), "{error}");
+        assert_eq!(calls.get(), 1, "校验失败不该整包重下");
+        assert!(!part.exists(), "坏 part 应该被删掉");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

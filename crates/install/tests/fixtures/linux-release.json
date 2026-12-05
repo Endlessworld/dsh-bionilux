@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "version": "0.10.0",
-  "minMobileVersion": "0.14.0",
+  "minMobileVersion": "0.0.0",
   "plugins": {
     "bootstrap": {
       "url": "https://github.com/Endlessworld/dsh-bionilux/releases/download/v0.10.0/linux-bootstrap-plugin.tar.xz",

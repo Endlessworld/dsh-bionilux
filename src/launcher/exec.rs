@@ -100,6 +100,12 @@ pub fn execute(spec: &ExecSpec<'_>) -> Result<(), String> {
     }
 }
 
+/// `siginfo.si_code` = `SYS_SECCOMP`（`<linux/seccomp.h>`）：SIGSYS 由 seccomp 过滤器的
+/// `SECCOMP_RET_TRAP` 产生。libc crate 在 Android 目标下只导出同名 syscall 号
+/// `SYS_seccomp`，不导出这个 si_code，所以自己写死（它与架构无关，恒为 1）。
+#[cfg(target_os = "android")]
+const SI_CODE_SECCOMP: i32 = 1;
+
 /// Run the guest under a ptrace supervisor that drops `SIGSYS`.
 ///
 /// Android's app seccomp policy traps syscalls a stock glibc startup makes
@@ -119,7 +125,12 @@ fn run_traced(exec_path: &CString, c_args: &[CString], c_env: &[CString]) -> ! {
         Ok(ForkResult::Child) => {
             // Die with the supervisor so a killed launcher leaves no orphan.
             unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) };
-            let _ = ptrace::traceme();
+            // traceme 失败就没有人在丢 SIGSYS，glibc 启动期会被直接打死。
+            // 此时 exec 照旧进行（没有别的选择），但必须留下原因，否则现场
+            // 只剩一个 128+SIGSYS 的退出码。
+            if let Err(e) = ptrace::traceme() {
+                eprintln!("[ERROR] ptrace(TRACEME) failed: {e}; this exec runs unsupervised");
+            }
             let _ = execve(exec_path, c_args, c_env);
             std::process::exit(126);
         }
@@ -138,30 +149,40 @@ fn run_traced(exec_path: &CString, c_args: &[CString], c_env: &[CString]) -> ! {
                 | Options::PTRACE_O_TRACEVFORK
                 | Options::PTRACE_O_TRACECLONE
                 | Options::PTRACE_O_TRACEEXEC;
-            let _ = ptrace::setoptions(child, opts);
+            if let Err(e) = ptrace::setoptions(child, opts) {
+                // 没有 fork/vfork/clone 跟踪，子孙就不受监督；说出来比静默强。
+                eprintln!("[ERROR] ptrace(SETOPTIONS) failed: {e}; children run unsupervised");
+            }
             let _ = ptrace::cont(child, None);
 
-            let exit_code = loop {
+            let mut exit_code = 1;
+            loop {
                 match waitpid(None, None) {
                     Ok(WaitStatus::Exited(pid, code)) => {
                         if pid == child {
-                            break code;
+                            exit_code = code;
                         }
                     }
                     Ok(WaitStatus::Signaled(pid, sig, _)) => {
                         if pid == child {
-                            break 128 + sig as i32;
+                            exit_code = 128 + sig as i32;
                         }
                     }
                     Ok(WaitStatus::Stopped(pid, sig)) => {
-                        // SIGSYS from the seccomp trap, and the SIGSTOP a freshly
-                        // traced child gets, are both dropped. Dropping SIGSTOP
-                        // costs guest job control, which a batch runner does not
-                        // need.
-                        let pass = if matches!(sig, Signal::SIGSYS | Signal::SIGSTOP) {
-                            None
-                        } else {
-                            Some(sig)
+                        // 只丢 seccomp 陷阱产生的 SIGSYS：guest 自己装了
+                        // seccomp 过滤器、或收到 `kill -SYS` 时，那个信号必须
+                        // 原样交给它，否则它的沙箱语义被偷改。SIGSTOP 是
+                        // ptrace 附上新 tracee 时的例行停，丢丢掉（代价是
+                        // guest 作业控制，批处理场景不需要）。
+                        let pass = match sig {
+                            Signal::SIGSYS => {
+                                let from_seccomp = ptrace::getsiginfo(pid)
+                                    .map(|info| info.si_code == SI_CODE_SECCOMP)
+                                    .unwrap_or(false);
+                                (!from_seccomp).then_some(sig)
+                            }
+                            Signal::SIGSTOP => None,
+                            _ => Some(sig),
                         };
                         let _ = ptrace::cont(pid, pass);
                     }
@@ -169,9 +190,13 @@ fn run_traced(exec_path: &CString, c_args: &[CString], c_env: &[CString]) -> ! {
                         let _ = ptrace::cont(pid, None);
                     }
                     Ok(_) => {}
-                    Err(_) => break 1,
+                    // 没有 tracee 了才结束：主 child 先退出、后台子孙还在跑时，
+                    // 提前退出会把它们 detach 成无人监督的进程，之后第一个
+                    // SIGSYS 就能把它们打死。
+                    Err(nix::errno::Errno::ECHILD) => break,
+                    Err(_) => break,
                 }
-            };
+            }
             std::process::exit(exit_code);
         }
         Err(e) => {

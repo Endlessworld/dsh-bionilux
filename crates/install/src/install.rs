@@ -157,12 +157,109 @@ where
     let text = serde_json::to_string_pretty(&record).map_err(|e| format!("写安装记录失败: {e}"))?;
     fs::write(staging.join("install.json"), text).map_err(|e| format!("写安装记录失败: {e}"))?;
 
+    // 旧槽位存在 = 升级。guest 的 /root 与 /home 是用户数据，新解出的 rootfs 让位给旧内容。
+    if let Err(error) = preserve_guest_home(&slot.root, &staging) {
+        let _ = remove_dir(&staging);
+        return Err(error);
+    }
+
     progress(Phase::Activating, "", 0, None);
     if let Err(error) = activate(staging.clone(), &slot.root) {
         let _ = remove_dir(&staging);
         return Err(error);
     }
     Ok(record)
+}
+
+/// guest 家目录：升级时要跨 rootfs 版本保留的用户数据。
+const GUEST_HOME_DIRS: [&str; 2] = ["root", "home"];
+
+/// 把旧槽位的 guest 家目录并进暂存 rootfs。
+///
+/// 同名条目以旧内容为准，新 rootfs 独有的文件保留。符号链接原样搬（不解析，避免顺着链接
+/// 把宿主路径写进来），FIFO/socket/设备文件跳过：那些是 guest 里可以重建的产品。
+fn preserve_guest_home(slot: &Path, staging: &Path) -> Result<(), String> {
+    let old_rootfs = slot.join("rootfs");
+    if !old_rootfs.is_dir() {
+        return Ok(());
+    }
+    for name in GUEST_HOME_DIRS {
+        let from = old_rootfs.join(name);
+        match fs::symlink_metadata(&from) {
+            Ok(meta) if meta.is_dir() => {}
+            // 旧家目录本身是链接或普通文件：说不清边界，宁可让安装失败也别静默丢数据。
+            Ok(_) => {
+                return Err(format!(
+                    "旧 runtime 的 /{name} 不是目录，拒绝保留: {}",
+                    from.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("检查 {} 失败: {error}", from.display())),
+        }
+        merge_entry(&from, &staging.join("rootfs").join(name))?;
+    }
+    Ok(())
+}
+
+/// 递归合并，`dst` 已有同名条目时以 `src` 为准。
+fn merge_entry(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(src).map_err(|e| format!("读取 {} 失败: {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        let target =
+            fs::read_link(src).map_err(|e| format!("读取链接 {} 失败: {e}", src.display()))?;
+        remove_entry(dst)?;
+        return copy_symlink(&target, dst);
+    }
+    if meta.is_dir() {
+        if let Ok(existing) = fs::symlink_metadata(dst)
+            && (!existing.is_dir() || existing.file_type().is_symlink())
+        {
+            remove_entry(dst)?;
+        }
+        fs::create_dir_all(dst).map_err(|e| format!("创建 {} 失败: {e}", dst.display()))?;
+        let entries =
+            fs::read_dir(src).map_err(|e| format!("读取目录 {} 失败: {e}", src.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("读取目录 {} 失败: {e}", src.display()))?;
+            merge_entry(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if meta.is_file() {
+        if let Ok(existing) = fs::symlink_metadata(dst) {
+            if existing.file_type().is_symlink() {
+                // 不删掉链接，`fs::copy` 会跟着它写到 rootfs 外面去。
+                fs::remove_file(dst)
+                    .map_err(|e| format!("删除同名链接 {} 失败: {e}", dst.display()))?;
+            } else if existing.is_dir() {
+                remove_dir(dst)?;
+            }
+        }
+        fs::copy(src, dst).map_err(|e| format!("复制 {} 失败: {e}", src.display()))?;
+    }
+    Ok(())
+}
+
+/// 删一条路径：目录递归删，链接和文件只删自己那一层。
+fn remove_entry(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => remove_dir(path),
+        Ok(_) => fs::remove_file(path).map_err(|e| format!("删除 {} 失败: {e}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("检查 {} 失败: {error}", path.display())),
+    }
+}
+
+#[cfg(unix)]
+fn copy_symlink(target: &Path, at: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, at).map_err(|e| format!("创建符号链接失败: {e}"))
+}
+
+#[cfg(not(unix))]
+fn copy_symlink(_target: &Path, at: &Path) -> Result<(), String> {
+    Err(format!("宿主不支持符号链接: {}", at.display()))
 }
 
 /// 暂存目录 → 槽位目录（保留旧目录直到新目录就位）。
@@ -278,13 +375,26 @@ fn archive_matches(archive: &Path, spec: &AssetSpec) -> bool {
 
 /// 兜底清理：进程被杀在解包半途时留下的暂存/旧目录（否则每次中断都会漏几百 MB）。
 pub fn cleanup_staging(files_dir: &Path) {
-    let Ok(entries) = fs::read_dir(env_root(files_dir)) else {
+    let env = env_root(files_dir);
+    let Ok(entries) = fs::read_dir(&env) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(".staging-") || name.ends_with(".old") {
+        let name = name.to_string_lossy().into_owned();
+        if name.starts_with(".staging-") {
+            let _ = fs::remove_dir_all(entry.path());
+            continue;
+        }
+        // `<id>.old` 是换入过程的中转备份：只有 `<id>` 已经就位它才是多余的。
+        // 槽位缺失时它可能是唯一副本（上次在 slot→.old 与 staging→slot 之间被杀），
+        // 删了旧环境就再也回不来。
+        if let Some(id) = name.strip_suffix(".old")
+            && !env.join(id).exists()
+        {
+            continue;
+        }
+        if name.ends_with(".old") {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -497,6 +607,19 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_staging_keeps_the_only_surviving_slot() {
+        let files_dir = scratch("cleanup-crash");
+        let env = env_root(&files_dir);
+        // 上次在 slot→.old 与 staging→slot 之间被杀：槽位还没就位，`.old` 是唯一副本
+        put(&env.join("test.old/bin/bionilux"), "old");
+
+        cleanup_staging(&files_dir);
+
+        assert!(env.join("test.old/bin/bionilux").is_file());
+        let _ = fs::remove_dir_all(&files_dir);
+    }
+
+    #[test]
     fn a_matching_download_is_reused_instead_of_refetched() {
         let files_dir = scratch("cache-hit");
         let assets = [
@@ -581,6 +704,109 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["downloads", "test"]);
+        let _ = fs::remove_dir_all(&files_dir);
+    }
+
+    #[test]
+    fn upgrade_keeps_guest_home_and_new_rootfs_files() {
+        let files_dir = scratch("upgrade-home");
+        install_with(
+            &files_dir,
+            ("backend-old.tar.xz", BACKEND_OLD),
+            ("rootfs.tar.xz", ROOTFS),
+            ("node.tar.xz", NODE),
+        )
+        .unwrap();
+        let slot = Slot::new(&files_dir, "test");
+        put(&slot.rootfs.join("root/.bash_history"), "apt update\n");
+        put(&slot.rootfs.join("home/dev/notes.txt"), "keep me");
+
+        install_with(
+            &files_dir,
+            ("backend-new.tar.xz", BACKEND_NEW),
+            ("rootfs.tar.xz", ROOTFS),
+            ("node.tar.xz", NODE),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(slot.launcher()).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(slot.rootfs.join("root/.bash_history")).unwrap(),
+            "apt update\n"
+        );
+        assert_eq!(
+            fs::read_to_string(slot.rootfs.join("home/dev/notes.txt")).unwrap(),
+            "keep me"
+        );
+        // 新 rootfs 自己带的系统文件不能因为保留家目录而消失
+        assert!(slot.rootfs.join("bin/bash").is_file());
+        let _ = fs::remove_dir_all(&files_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_home_root_fails_the_install_instead_of_dropping_data() {
+        let files_dir = scratch("upgrade-home-link");
+        install_with(
+            &files_dir,
+            ("backend-old.tar.xz", BACKEND_OLD),
+            ("rootfs.tar.xz", ROOTFS),
+            ("node.tar.xz", NODE),
+        )
+        .unwrap();
+        let slot = Slot::new(&files_dir, "test");
+        let outside = scratch("upgrade-home-link-outside");
+        let home = slot.rootfs.join("home");
+        let _ = fs::remove_dir_all(&home);
+        fs::remove_file(&home).ok();
+        std::os::unix::fs::symlink(&outside, &home).unwrap();
+
+        let error = install_with(
+            &files_dir,
+            ("backend-new.tar.xz", BACKEND_NEW),
+            ("rootfs.tar.xz", ROOTFS),
+            ("node.tar.xz", NODE),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("不是目录"), "{error}");
+        // 拒绝就拒绝到底：旧 runtime 一个字节都没动
+        assert_eq!(fs::read_to_string(slot.launcher()).unwrap(), "old");
+        let _ = fs::remove_dir_all(&files_dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserved_symlinks_are_recreated_not_followed() {
+        let files_dir = scratch("upgrade-home-symlink");
+        install_with(
+            &files_dir,
+            ("backend-old.tar.xz", BACKEND_OLD),
+            ("rootfs.tar.xz", ROOTFS),
+            ("node.tar.xz", NODE),
+        )
+        .unwrap();
+        let slot = Slot::new(&files_dir, "test");
+        put(&slot.rootfs.join("home/dev/data/real.txt"), "payload");
+        std::os::unix::fs::symlink("data/real.txt", slot.rootfs.join("home/dev/link.txt")).unwrap();
+
+        install_with(
+            &files_dir,
+            ("backend-new.tar.xz", BACKEND_NEW),
+            ("rootfs.tar.xz", ROOTFS),
+            ("node.tar.xz", NODE),
+        )
+        .unwrap();
+
+        let link = slot.rootfs.join("home/dev/link.txt");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("data/real.txt"));
         let _ = fs::remove_dir_all(&files_dir);
     }
 }

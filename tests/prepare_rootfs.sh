@@ -14,6 +14,11 @@ ln -s / "$ROOT/root-link"
 ln -s ../../../../usr/share/marker "$ROOT/nested/deep/escape"
 ln -s ../usr/share/marker "$ROOT/root-escape"
 ln -s /../../usr/share/marker "$ROOT/absolute-dotdot"
+ln -s ../usr/share/marker "$ROOT/nested/deep/rel-ok"
+ln -s ./marker "$ROOT/usr/share/rel-self"
+ln -s /opt/elsewhere "$ROOT/nested/deep/outside"
+mkdir -p "$ROOT/a/b/c/d"
+ln -s /usr/share/marker "$ROOT/a/b/c/d/link4"
 chmod 755 "$ROOT/tmp" "$ROOT/var/tmp"
 
 reject() {
@@ -34,6 +39,13 @@ reject sh "$PREP" --rootfs "$ROOT" --verify
 
 sh "$PREP" --rootfs "$ROOT" --dns '1.1.1.1 2001:db8::1' > /dev/null
 [ "$(readlink "$ROOT/entry")" = "$ROOT/usr/share/marker" ]
+[ "$(readlink "$ROOT/nested/deep/link")" = "$ROOT/usr/share/marker" ]
+[ "$(readlink "$ROOT/a/b/c/d/link4")" = "$ROOT/usr/share/marker" ]
+[ "$(readlink "$ROOT/nested/deep/outside")" = "$ROOT/opt/elsewhere" ]
+[ "$(readlink "$ROOT/nested/deep/escape")" = "$ROOT/usr/share/marker" ]
+# Relative links that never leave the guest root stay byte-for-byte intact.
+[ "$(readlink "$ROOT/nested/deep/rel-ok")" = ../usr/share/marker ]
+[ "$(readlink "$ROOT/usr/share/rel-self")" = ./marker ]
 [ "$(cat "$ROOT/entry")" = guest ]
 [ "$(cat "$ROOT/nested/deep/escape")" = guest ]
 [ "$(cat "$ROOT/root-escape")" = guest ]
@@ -52,7 +64,11 @@ reject sh "$PREP" --rootfs "$ROOT" --verify --dns 1.1.1.1
 sh "$PREP" --rootfs "$ROOT" --relative-links > /dev/null
 [ "$(readlink "$ROOT/entry")" = usr/share/marker ]
 [ "$(readlink "$ROOT/nested/deep/link")" = ../../usr/share/marker ]
+[ "$(readlink "$ROOT/a/b/c/d/link4")" = ../../../../usr/share/marker ]
+[ "$(readlink "$ROOT/nested/deep/outside")" = ../../opt/elsewhere ]
 [ "$(readlink "$ROOT/root-link")" = . ]
+[ "$(readlink "$ROOT/nested/deep/rel-ok")" = ../usr/share/marker ]
+[ "$(readlink "$ROOT/usr/share/rel-self")" = ./marker ]
 sh "$PREP" --rootfs "$ROOT" --relative-links > /dev/null
 [ "$(readlink "$ROOT/entry")" = usr/share/marker ]
 mv "$ROOT" "$WORK/moved"
@@ -68,9 +84,61 @@ ln -s /missing "$WORK/fail/root/link"
 printf '#!/bin/sh\nexit 1\n' > "$WORK/fail/bin/ln"
 chmod +x "$WORK/fail/bin/ln"
 reject env PATH="$WORK/fail/bin:$PATH" sh "$PREP" --rootfs "$WORK/fail/root"
+printf '#!/bin/sh\nexit 1\n' > "$WORK/fail/bin/readlink"
+chmod +x "$WORK/fail/bin/readlink"
+# A failing readlink must fail the count, not silently report zero links.
+reject env PATH="$WORK/fail/bin:$PATH" sh "$PREP" --rootfs "$WORK/fail/root" --verify
+reject env PATH="$WORK/fail/bin:$PATH" sh "$PREP" --rootfs "$WORK/fail/root"
 mkdir -p "$WORK/blocked/var"
 printf 'not a directory\n' > "$WORK/blocked/var/tmp"
 reject sh "$PREP" --rootfs "$WORK/blocked"
+
+# --android: the ldconfig divert that ships inside the release rootfs. It is
+# recorded with the host's dpkg-divert, so the case is skipped where the host
+# lacks it instead of failing.
+if command -v dpkg-divert > /dev/null; then
+    AR="$WORK/android-root"
+    mkdir -p "$AR/usr/sbin" "$AR/var/lib/dpkg"
+    printf '#!/bin/sh\necho real ldconfig\n' > "$AR/usr/sbin/ldconfig"
+    chmod 755 "$AR/usr/sbin/ldconfig"
+    sh "$PREP" --rootfs "$AR" --android --dry-run > /dev/null
+    [ ! -e "$AR/usr/sbin/ldconfig.distrib" ]
+    reject sh "$PREP" --rootfs "$AR" --android --verify
+    sh "$PREP" --rootfs "$AR" --android > /dev/null
+    [ -x "$AR/usr/sbin/ldconfig.distrib" ]
+    grep -q 'bionilux-ldconfig-adapter-v1' "$AR/usr/sbin/ldconfig"
+    [ "$(dpkg-divert --root "$AR" --truename /usr/sbin/ldconfig)" = /usr/sbin/ldconfig.distrib ]
+    sh "$PREP" --rootfs "$AR" --android --verify > /dev/null
+    # Idempotent: a second run adds no second diversion and refreshes the adapter.
+    sh "$PREP" --rootfs "$AR" --android > /dev/null
+    [ "$(grep -c '/usr/sbin/ldconfig.distrib' "$AR/var/lib/dpkg/diversions" || true)" = 1 ]
+    sh "$PREP" --rootfs "$AR" --android --verify > /dev/null
+    # A tampered adapter fails verification and a normal run repairs it.
+    printf '#!/bin/sh\nexit 0\n' > "$AR/usr/sbin/ldconfig"
+    reject sh "$PREP" --rootfs "$AR" --android --verify
+    sh "$PREP" --rootfs "$AR" --android > /dev/null
+    sh "$PREP" --rootfs "$AR" --android --verify > /dev/null
+    # A diversion owned by a package is never replaced.
+    PK="$WORK/package-diversion"
+    mkdir -p "$PK/usr/sbin" "$PK/var/lib/dpkg"
+    printf '#!/bin/sh\n' > "$PK/usr/sbin/ldconfig"
+    chmod 755 "$PK/usr/sbin/ldconfig"
+    printf '/usr/sbin/ldconfig\n/usr/sbin/ldconfig.distrib\nlibc-bin\n' \
+        > "$PK/var/lib/dpkg/diversions"
+    reject sh "$PREP" --rootfs "$PK" --android
+    reject sh "$PREP" --rootfs "$PK" --android --verify
+    [ ! -e "$PK/usr/sbin/ldconfig.distrib" ]
+    # Nor is a local diversion that points somewhere else.
+    LC="$WORK/local-diversion"
+    mkdir -p "$LC/usr/sbin" "$LC/var/lib/dpkg"
+    printf '#!/bin/sh\n' > "$LC/usr/sbin/ldconfig"
+    chmod 755 "$LC/usr/sbin/ldconfig"
+    dpkg-divert --root "$LC" --local --rename --add --divert /usr/sbin/ldconfig.other /usr/sbin/ldconfig
+    reject sh "$PREP" --rootfs "$LC" --android
+    [ ! -e "$LC/usr/sbin/ldconfig.other.adapter" ]
+else
+    echo 'skip: dpkg-divert is not available; --android not exercised' >&2
+fi
 
 # CLI validation must fail before launching a guest or contacting a device.
 reject bash "$PROJECT/tests/acceptance.sh" --runtime typo

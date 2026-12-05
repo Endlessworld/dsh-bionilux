@@ -53,7 +53,17 @@ fi
 # Cache, configuration and library paths are always below the physical
 # rootfs.  readlink -f works on those even in a guest; only the rootfs itself
 # is rewritten by the getcwd hook, which is why it is not canonicalized above.
-resolve_path() { readlink -f -- "$1" 2>/dev/null; }
+# 解析成物理路径。注意：适配器在 guest 里跑时 preload 是活着的，它会把物理 rootfs
+# 路径映射回 guest 路径，`readlink -f` 可能因此失败（实测：真机上 resolve 不了
+# <rootfs>/etc，适配器直接退出）。路径本身已经被 physical()/reject_dotdot 校验过，
+# 解析不出来时按原样返回，让上层的「必须以 rootfs 开头」检查继续生效。
+resolve_path() {
+    resolved=$(readlink -f -- "$1" 2>/dev/null) && [ -n "$resolved" ] && {
+        printf '%s' "$resolved"
+        return 0
+    }
+    printf '%s' "$1"
+}
 
 distrib="$rootfs/usr/sbin/ldconfig.distrib"
 [ -x "$distrib" ] || die "missing $distrib; run prepare-android-rootfs.sh"

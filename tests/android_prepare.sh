@@ -131,6 +131,10 @@ for arg in "$@"; do
 done
 case " $* " in
     *' --listpackage '*)
+        if [ "${DPKG_STUB_REJECT_LOOKUP:-0}" = 1 ]; then
+            printf 'dpkg-divert: fixture lookup denied\n' >&2
+            exit 126
+        fi
         [ -f "$state" ] || exit 0
         awk -F'|' -v f="$file" '$2 == f { print $1 }' "$state"
         ;;
@@ -157,6 +161,12 @@ cat > "$LAUNCHER" <<'LAUNCH'
 cmd=$1; shift
 case $cmd in
     /usr/bin/dpkg-divert) exec "$DPKG_STUB" "$@" ;;
+    /usr/sbin/ldconfig.distrib)
+        if [ "${DPKG_STUB_REJECT_LDCONFIG:-0}" = 1 ]; then
+            printf 'ldconfig: fixture execution denied\n' >&2
+            exit 126
+        fi
+        exec "$DPKG_STUB_ROOT$cmd" "$@" ;;
     /usr/sbin/ldconfig) BIONILUX_ROOTFS=$DPKG_STUB_ROOT exec "$DPKG_STUB_ROOT/usr/sbin/ldconfig" "$@" ;;
     *) exec "$DPKG_STUB_ROOT$cmd" "$@" ;;
 esac
@@ -173,6 +183,16 @@ sh "$PREPARE" --rootfs "$ROOT" --launcher "$LAUNCHER" --preload "$STUB" > /dev/n
 [ -s "$ROOT/etc/ld.so.cache" ]
 grep -aq 'libbnfixture\.so\.1' "$ROOT/etc/ld.so.cache"
 
+# A failed query or a ldconfig that cannot run must surface the original reason,
+# not a generic "did not run" message.
+reject env DPKG_STUB_REJECT_LOOKUP=1 sh "$PREPARE" --rootfs "$ROOT" --launcher "$LAUNCHER" --preload "$STUB"
+grep -q 'dpkg-divert: fixture lookup denied' "$WORK/rejected.log"
+grep -q 'cannot read the ldconfig diversion owner' "$WORK/rejected.log"
+
+reject env DPKG_STUB_REJECT_LDCONFIG=1 sh "$PREPARE" --rootfs "$ROOT" --launcher "$LAUNCHER" --preload "$STUB"
+grep -q 'ldconfig: fixture execution denied' "$WORK/rejected.log"
+grep -q 'the diverted ldconfig failed (exit 126)' "$WORK/rejected.log"
+
 # A diversion owned by a package, or a local one with another target, is
 # refused by --listpackage/--truename rather than silently overwritten.
 printf 'libc6|/usr/sbin/ldconfig|/usr/sbin/ldconfig.distrib\n' > "$ROOT/var/lib/dpkg/diversions"
@@ -182,5 +202,18 @@ grep -q 'not local' "$WORK/rejected.log"
 printf 'LOCAL|/usr/sbin/ldconfig|/usr/sbin/ldconfig.elsewhere\n' > "$ROOT/var/lib/dpkg/diversions"
 reject sh "$PREPARE" --rootfs "$ROOT" --launcher "$LAUNCHER" --preload "$STUB"
 grep -q 'not ours' "$WORK/rejected.log"
+
+# A guest whose preload maps physical paths back to guest paths can make
+# `readlink -f` fail. The adapter must fall back to the path it was given
+# instead of dying (observed on a real device: "cannot resolve <rootfs>/etc").
+mkdir -p "$WORK/fail-readlink"
+printf '#!/bin/sh\nexit 1\n' > "$WORK/fail-readlink/readlink"
+chmod +x "$WORK/fail-readlink/readlink"
+if ! PATH="$WORK/fail-readlink:$PATH" run -r / > "$WORK/readlink-fail.log" 2>&1; then
+    echo 'the adapter died when readlink failed' >&2
+    cat "$WORK/readlink-fail.log" >&2
+    exit 1
+fi
+[ -s "$ROOT/etc/ld.so.cache" ] || { echo 'no guest cache after a failed readlink' >&2; exit 1; }
 
 echo 'android prepare regressions passed'

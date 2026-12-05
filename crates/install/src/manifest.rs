@@ -3,7 +3,7 @@
 //! 形状对齐 bionilux v0.10.0 的真实清单（`src-tauri/tests/fixtures/linux-release.json`）：
 //!
 //! ```json
-//! { "schemaVersion": 1, "version": "0.10.0", "minMobileVersion": "0.14.0",
+//! { "schemaVersion": 1, "version": "0.10.0", "minMobileVersion": "0.0.0",
 //!   "plugins": { ... },
 //!   "runtimes": [ { "id": "debian-minimal", "architecture": "arm64",
 //!                   "backend": "bionilux",

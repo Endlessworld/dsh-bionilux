@@ -1,8 +1,8 @@
 #!/bin/sh
 # Prepare a Debian rootfs for bionilux / the DSH Linux runtime.
 #
-# Two things a rootfs needs before a guest can use it on Android, both of which
-# bionilux deliberately does *not* fix at run time:
+# Three things a rootfs needs before a guest can use it on Android, all of
+# which bionilux deliberately does *not* fix at run time:
 #
 #  1. Absolute symbolic links. A Debian rootfs contains links such as
 #     /etc/localtime -> /usr/share/zoneinfo/Etc/UTC. The kernel resolves that
@@ -18,15 +18,26 @@
 #     consuming app is responsible for learning the device's DNS servers and
 #     passing them here.
 #
+#  3. ldconfig. libc-bin's dpkg trigger runs /usr/sbin/ldconfig, which is a
+#     static binary and therefore outside preload control; `-r /` then makes
+#     it write the host's read-only /etc. --android keeps the real binary as
+#     /usr/sbin/ldconfig.distrib and installs scripts/ldconfig-android.sh in
+#     its place. This has to be part of the published rootfs: the consuming
+#     app never runs a device-side preparation step before installing packages.
+#
 # Usage:
 #   prepare-rootfs.sh --rootfs DIR [--dns "1.2.3.4 5.6.7.8"] [--relative-links]
-#                     [--dry-run] [--verify]
+#                     [--android] [--dry-run] [--verify]
 #
 #   --rootfs DIR        rootfs to modify (required)
 #   --dns "A B"         write /etc/resolv.conf with these nameservers
 #   --relative-links    rewrite absolute links as relative instead of
 #                       rootfs-absolute. Keeps the rootfs relocatable, but the
 #                       guest then sees a relative link target.
+#   --android           divert /usr/sbin/ldconfig to /usr/sbin/ldconfig.distrib
+#                       and install the ldconfig adapter in its place. Uses the
+#                       host's dpkg-divert on the rootfs, is idempotent, and
+#                       refuses to overwrite a diversion it does not own.
 #   --dry-run           report what would change, change nothing
 #   --verify            only check, and fail if anything needs fixing
 set -eu
@@ -34,6 +45,7 @@ set -eu
 ROOTFS=""
 DNS=""
 MODE=absolute
+ANDROID=0
 DRY=0
 VERIFY=0
 
@@ -44,9 +56,10 @@ while [ $# -gt 0 ]; do
             case "$1" in --rootfs) ROOTFS="$2" ;; --dns) DNS="$2" ;; esac
             shift 2 ;;
         --relative-links)  MODE=relative; shift ;;
+        --android)         ANDROID=1; shift ;;
         --dry-run)         DRY=1; shift ;;
         --verify)          VERIFY=1; shift ;;
-        -h|--help)         sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)         sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -81,7 +94,8 @@ normalise_guest() {
 desired_link_target() {
     link_path=$1
     link_target=$2
-    directory=$(dirname "${link_path#"$ROOTFS"/}")
+    directory=${link_path#"$ROOTFS"/}
+    case "$directory" in */*) directory=${directory%/*} ;; *) directory=. ;; esac
     case "$link_target" in
         "$ROOTFS") guest_target=/ ;;
         "$ROOTFS"/*) guest_target=${link_target#"$ROOTFS"} ;;
@@ -109,7 +123,7 @@ desired_link_target() {
         prefix=""
         while [ "$directory" != . ]; do
             prefix="../$prefix"
-            directory=$(dirname "$directory")
+            case "$directory" in */*) directory=${directory%/*} ;; *) directory=. ;; esac
         done
         new_target="$prefix${guest_target#/}"
         printf '%s\n' "${new_target:-.}"
@@ -119,29 +133,35 @@ desired_link_target() {
 }
 
 count_pending_links() {
-    printf '%s\n' "$links" | while IFS= read -r link; do
+    count=0
+    while IFS= read -r link; do
         [ -n "$link" ] || continue
-        target=$(readlink "$link") || exit 1
-        wanted=$(desired_link_target "$link" "$target") || exit 1
-        [ "$wanted" = "$target" ] || echo "$link"
-    done | wc -l
+        target=$(readlink "$link") || return 1
+        wanted=$(desired_link_target "$link" "$target") || return 1
+        [ "$wanted" = "$target" ] || count=$((count + 1))
+    done <<EOF
+$links
+EOF
+    printf '%s' "$count"
 }
 
 echo "== absolute symlinks under $ROOTFS"
-before=$(count_pending_links)
+before=$(count_pending_links) || exit 1
 if [ "$VERIFY" = 1 ]; then
     [ "$before" -eq 0 ] || { echo "NEEDS-FIX $before absolute link(s) need rewriting"; exit 1; }
 elif [ "$DRY" = 1 ]; then
     echo "would rewrite $before absolute link(s) (mode: $MODE)"
 else
-    printf '%s\n' "$links" | while IFS= read -r link; do
+    while IFS= read -r link; do
         [ -n "$link" ] || continue
         target=$(readlink "$link") || exit 1
         new_target=$(desired_link_target "$link" "$target") || exit 1
         [ "$target" != "$new_target" ] || continue
         ln -sfn "$new_target" "$link" || exit 1
-    done
-    after=$(count_pending_links)
+    done <<EOF
+$links
+EOF
+    after=$(count_pending_links) || exit 1
     [ "$after" -eq 0 ] || { echo "NEEDS-FIX $after link(s) still need rewriting" >&2; exit 1; }
     echo "rewrote $before link(s); pending links now: $after"
 fi
@@ -192,5 +212,73 @@ for d in tmp var/tmp; do
         chmod 1777 "$ROOTFS/$d"
     fi
 done
+
+# ── 4. Android ldconfig divert ──────────────────────────────────────
+# libc-bin's dpkg trigger runs /usr/sbin/ldconfig -- a static binary the
+# preload cannot redirect -- so an unprivileged guest writes the host's /etc.
+# The diversion lives in the rootfs's own dpkg database and the adapter is
+# installed as the command, so a later `apt-get install` keeps both.
+if [ "$ANDROID" = 1 ]; then
+    echo "== android ldconfig divert under $ROOTFS"
+    adapter=$(cd "$(dirname "$0")" && pwd -P)/ldconfig-android.sh
+    [ -f "$adapter" ] || { echo "ldconfig adapter is missing: $adapter" >&2; exit 2; }
+    grep -q 'bionilux-ldconfig-adapter-v1' "$adapter" \
+        || { echo "not the ldconfig adapter: $adapter" >&2; exit 2; }
+    command -v dpkg-divert > /dev/null 2>&1 \
+        || { echo "dpkg-divert is required for --android" >&2; exit 2; }
+    ldconfig=$ROOTFS/usr/sbin/ldconfig
+    distrib=$ROOTFS/usr/sbin/ldconfig.distrib
+
+    # --root makes dpkg-divert read and write the rootfs's diversions database
+    # and move files inside the rootfs; the host's own dpkg state is untouched.
+    owner=$(dpkg-divert --root "$ROOTFS" --listpackage /usr/sbin/ldconfig) \
+        || { echo "cannot read the ldconfig diversion owner" >&2; exit 2; }
+    truename=$(dpkg-divert --root "$ROOTFS" --truename /usr/sbin/ldconfig) \
+        || { echo "cannot read the ldconfig diversion target" >&2; exit 2; }
+
+    # Ownership is decided from dpkg's machine-readable answers: an empty owner
+    # with the original truename means no diversion, LOCAL with our target is
+    # the one this script owns, anything else belongs to a package or to
+    # another local rule and must not be overridden.
+    if [ "$owner" = LOCAL ] && [ "$truename" = /usr/sbin/ldconfig.distrib ]; then
+        ours=1
+    elif [ -n "$owner" ] || { [ -n "$truename" ] && [ "$truename" != /usr/sbin/ldconfig ]; }; then
+        echo "/usr/sbin/ldconfig is already diverted to ${truename:-?} by ${owner:-an unknown owner}; leaving it alone" >&2
+        exit 2
+    else
+        ours=0
+    fi
+
+    if [ "$VERIFY" = 1 ]; then
+        [ "$ours" = 1 ] || {
+            echo "NEEDS-FIX /usr/sbin/ldconfig is not diverted to /usr/sbin/ldconfig.distrib"; exit 1;
+        }
+        [ -x "$distrib" ] || {
+            echo "NEEDS-FIX /usr/sbin/ldconfig.distrib is missing or not executable"; exit 1;
+        }
+        grep -q 'bionilux-ldconfig-adapter-v1' "$ldconfig" 2>/dev/null || {
+            echo "NEEDS-FIX /usr/sbin/ldconfig is not the bionilux adapter"; exit 1;
+        }
+        echo "android ldconfig divert ok"
+    elif [ "$DRY" = 1 ]; then
+        [ "$ours" = 1 ] || echo "would divert /usr/sbin/ldconfig to /usr/sbin/ldconfig.distrib"
+        echo "would install $adapter as /usr/sbin/ldconfig (mode 0755)"
+    else
+        if [ "$ours" = 0 ]; then
+            [ -e "$ldconfig" ] || { echo "the rootfs has no /usr/sbin/ldconfig to divert" >&2; exit 2; }
+            dpkg-divert --root "$ROOTFS" --local --rename --add /usr/sbin/ldconfig \
+                || { echo "dpkg-divert failed to add the ldconfig diversion" >&2; exit 2; }
+            [ -x "$distrib" ] || { echo "missing $distrib after the diversion" >&2; exit 2; }
+        fi
+        # The adapter is always refreshed: an existing diversion only means the
+        # names are in place, not that the installed script matches this tree.
+        tmp=$ROOTFS/usr/sbin/.ldconfig.adapter.$$
+        cp "$adapter" "$tmp" && chmod 0755 "$tmp" \
+            || { rm -f "$tmp"; echo "cannot stage the ldconfig adapter" >&2; exit 2; }
+        mv -f "$tmp" "$ldconfig" \
+            || { rm -f "$tmp"; echo "cannot install the ldconfig adapter" >&2; exit 2; }
+        echo "installed the ldconfig adapter; the real binary is $distrib"
+    fi
+fi
 
 echo "done"

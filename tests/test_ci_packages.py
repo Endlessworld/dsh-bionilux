@@ -14,7 +14,7 @@ SCRIPT = (ROOT / "scripts/ci-install-packages.sh").read_text(encoding="utf-8")
 
 class SourceContractTests(unittest.TestCase):
     def test_strict_bounded_authenticated_apt(self):
-        for text in ("set -euo pipefail", "180s apt-get", "600s apt-get", "--kill-after=15s",
+        for text in ("set -euo pipefail", "180s apt-get", "240s apt-get", "420s apt-get", "--kill-after=15s",
                      "Acquire::Retries=2", "APT::Update::Error-Mode=any", "Acquire::ForceIPv4=true",
                      "Acquire::AllowInsecureRepositories=false", "APT::Get::AllowUnauthenticated=false"):
             self.assertIn(text, SCRIPT)
@@ -96,13 +96,15 @@ sys.exit(0)
     def test_normal_success_never_uses_fallback(self):
         rc, commands, sources = self.run_case()
         self.assertEqual(rc, 0)
-        self.assertEqual(len(commands), 2)
+        # update, download-only, install
+        self.assertEqual(len(commands), 3)
         self.assertEqual(sources, [])
 
     def test_dns_failure_retries_signed_override_for_update_and_install(self):
         rc, commands, sources = self.run_case("Temporary failure resolving archive.ubuntu.com")
         self.assertEqual(rc, 0)
-        self.assertEqual(len(commands), 3)
+        # failing normal update, fallback update, download-only, install
+        self.assertEqual(len(commands), 4)
         self.assertTrue(all(any("Dir::Etc::sourcelist=" in arg for arg in cmd) for cmd in commands[1:]))
         self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", sources[0])
 

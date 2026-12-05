@@ -183,6 +183,63 @@ guest 视角：取当前目录的**物理**路径（`/proc/self/fd/N`，且必�
 xattr 路径入口、旧 glibc `__xstat*` ABI、`shm_open` 和命名信号量已补齐。
 共享内存及信号量使用 rootfs 的可写 `/dev/shm`，需要文件锁、共享 mmap 和进程共享
 futex 支持；创建、重开、互斥创建、引用计数、unlink 和跨进程同步有独立回归。
+
+## loader 的 SIGSYS 入口 stub（`cargo xtask loader`）
+
+Android app 域的 seccomp 会把非 bionic libc 启动期的某些 syscall 变成 `SIGSYS`，进程在
+`main()` 之前就被打死。`src/launcher/exec.rs` 的 `run_traced()` 只覆盖 launcher 自己的
+进程树；**直接 exec 的 glibc 程序**（也就是我们唯一在用的形式：
+`<loader> --library-path … --argv0 prog args`）完全裸奔。所以要把 handler 安装做进 loader 本身。
+
+**不能新增 `PT_LOAD`**：glibc 会按 `AT_PHDR` 重新解析 loader 自己的 phdr 表，多出一个段就让
+`l_info[]` 出现野指针（实测 `rax=0x800000000`，在 `add %r8,0x8(%rax)` 处 SIGSEGV）。
+**也不能扩最后一个 `RW` 段**：它的文件尾部已经是 `.bss`。
+
+**做法**：把 stub 写进可执行段自身的页内对齐空隙（`p_offset+p_filesz` 之后、下一段之前，
+本来就在同一个可执行页里且不属于任何 section），只把该段的 `p_filesz/p_memsz` 推到覆盖 stub。
+
+**`e_entry` 必须保持原值**：早期版本把 `e_entry` 指向 stub，实测打断生产路径——
+`<loader> /bin/true` 直接 `rc=-11`。现在改为在 `e_entry` 处打 4 字节热补丁：
+
+```
+原首指令 orig[4]        → 复制到 stub 末尾（replay）
+replay + 4              → b e_entry+4
+stub 尾部占位 b          → b replay
+stub 字节本身            → b stub_start（先装 handler，再进 replay）
+```
+
+stub 用裸 `rt_sigaction` 装 `SA_SIGINFO` handler（aarch64 `134`、x86_64 `13`），handler 只在
+`si_code == SYS_SECCOMP` 时把返回槽置为 `-ENOSYS`（aarch64 `ucontext` 里 x0、x86_64 `[rdx+0x90]`），
+其它来源的 SIGSYS 恢复 `SIG_DFL` 后 `tgkill` 重新投递。入参寄存器与 `sp` 全部保存恢复，跳回用 `jmp`。
+
+**平台范围**：aarch64 已实现并在真机验证；`--abi x86_64` 默认不注入并打印说明
+（5 字节 `jmp rel32` 需要指令长度解码并搬移首指令，风险与收益不匹配）。
+
+**验收**：`cargo test -p xtask`（`e_entry` 不变、入口 4 字节是 `b`、replay 含原指令、二次注入被拒）；
+真机 A/B 用同一个 glibc 程序分别跑原 loader 与打桩 loader。
+
+**已知边界**：只覆盖经 loader 启动的动态链接程序。静态程序的 `svc` 不经过 loader；
+`SECCOMP_RET_KILL_PROCESS` 型过滤器也不会产生可捕获的 SIGSYS。
+
+## 构建期 Android 适配（`prepare-rootfs.sh --android`）
+
+`libc-bin` 的 dpkg trigger 会执行 `/usr/sbin/ldconfig`，它是**静态**二进制、不受 preload 控制，
+`-r /` 会去写宿主的只读 `/etc`。所以发布给 Android 的 rootfs 必须在**构建期**就做好
+[diversion](https://man7.org/linux/man-pages/man8/dpkg-divert.8.html)，不能指望运行时补：
+
+```
+dpkg-divert --root <rootfs> --local --rename --add /usr/sbin/ldconfig
+# 再把 scripts/ldconfig-android.sh 装成 <rootfs>/usr/sbin/ldconfig（真实二进制留在
+# ldconfig.distrib），由它把每个路径改写成 BIONILUX_ROOTFS 下
+```
+
+- **幂等**：已经是我们自己的 diversion 时只更新 adapter；别人的 diversion（package 或其它
+  local 规则）直接报错，不覆盖。
+- **为什么在 CI**：diversion 记录在 `/var/lib/dpkg/diversions` 里，跨包升级持久；`libc-bin`
+  被替换时 diversion 仍然生效，不需要 `apt-mark hold`（我们并不修改 glibc 字节）。
+- `scripts/prepare-android-rootfs.sh` 降级为**设备端补跑**变体：它需要 launcher 在设备上
+  跑 guest 命令，而发布路径已经不需要它。
+- dpkg 会对 Essential 包 + `--rename` 给出 warning，这是该方案的预期输出。
 它们是文件支持的对象，不能假定具备 tmpfs 的容量或整机重启清空特性。
 
 `readlink` 与 `realpath` 的自身 exe 查询报告实际程序；启动入口为符号链接时，
