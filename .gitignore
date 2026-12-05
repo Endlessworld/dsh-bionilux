@@ -23,3 +23,7 @@ tmp-*
 COMMIT_MSG_TMP.txt
 # Local IDE state
 .openidea/
+# Local agent workspace artifacts (not project code)
+/MEMORY.md
+/memory/
+/docs/PRELOAD_COVERAGE.md
