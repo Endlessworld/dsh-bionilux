@@ -1,4 +1,4 @@
-## 0.13.0
+## 0.13.1
 
 - **新增 `--policy jni`**（`scripts/check_elf_alignment.py`）：loader 这类要被 Android linker 从 APK 直接映射的对象，除了 `PT_LOAD.p_align` 之外还必须满足 ELF64 小端、`e_type=ET_DYN`、至少一个 `PT_DYNAMIC`。`debug-build.yml` 对 `bionilux-loader-<arch>.so` 跑了这一档（arm64 16384 / x86_64 4096），`release.yml` 复用该 workflow，所以发布资产必然过门禁。真实产物已验证：两个 ABI 的 loader 通过，proot 的 ET_EXEC loader 与强套 16 KiB 的 x86_64 loader 被拒。
 - **升级保留范围扩到用户资产**（`crates/install`）：`GUEST_HOME_DIRS` 从 `root`/`home` 扩成 `root`/`home`/`opt`/`usr/local`/`etc/apt`。此前 update 之后用户 `apt install` 的包与镜像选择会丢；现在只搬这五个目录，其余（`/var`、`/usr` 其余、`/etc` 其余）仍以新 rootfs 为准。
@@ -18,4 +18,4 @@
 
 - CI：`bionilux-loader-<arch>.so` 改为经 `cargo xtask loader` 产出（直接从 rootfs 拷会把未打桩的 loader 发出去）；rootfs 打包前清理 apt 二进制索引（`pkgcache.bin`/`srcpkgcache.bin`）并断言归档里没有；依赖下载与安装拆成两段超时（240s download-only + 420s install）。
 - 清单 `minMobileVersion` 调整为 `0.0.0`：校验逻辑已在消费方就位，但 app 版本与清单下限尚未对齐，先不拦截。
-- 版本号 0.12.2。launcher / preload / rootfs / node / backend 资产重建。
+- 版本号 0.13.1。launcher / preload / rootfs / node / backend 资产重建。
