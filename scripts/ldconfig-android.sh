@@ -30,6 +30,15 @@ if [ -z "$rootfs" ]; then
         *) die 'cannot derive the rootfs; set BIONILUX_ROOTFS' ;;
     esac
 fi
+# Invoked as the guest's own /usr/sbin/ldconfig with no physical rootfs: there
+# is nothing to prefix and the guest namespace already maps / onto the image
+# (proot, or the supervised launcher). Running the real binary here is the
+# whole job -- prefixing equals / and the checks below would refuse it.
+if [ -z "$rootfs" ]; then
+    distrib=/usr/sbin/ldconfig.distrib
+    [ -x "$distrib" ] || die "missing $distrib; run prepare-android-rootfs.sh"
+    exec "$distrib" "$@"
+fi
 case $rootfs in
     /*) ;;
     *) die "BIONILUX_ROOTFS must be absolute: $rootfs" ;;
