@@ -212,8 +212,13 @@ stub 用裸 `rt_sigaction` 装 `SA_SIGINFO` handler（aarch64 `134`、x86_64 `13
 `si_code == SYS_SECCOMP` 时把返回槽置为 `-ENOSYS`（aarch64 `ucontext` 里 x0、x86_64 `[rdx+0x90]`），
 其它来源的 SIGSYS 恢复 `SIG_DFL` 后 `tgkill` 重新投递。入参寄存器与 `sp` 全部保存恢复，跳回用 `jmp`。
 
-**平台范围**：aarch64 已实现并在真机验证；`--abi x86_64` 默认不注入并打印说明
-（5 字节 `jmp rel32` 需要指令长度解码并搬移首指令，风险与收益不匹配）。
+**平台范围**：两个 ABI 都已实现，`cargo xtask loader` 默认注入（`--no-stub` 关闭；
+`--stub` 在未实现的 ABI 上直接失败）。aarch64 有真机验证；x86_64 的 stub（5 字节
+`jmp rel32` + 首指令搬移）只有离线结构校验，**没有真机验收**——x86_64 只跑模拟器。
+
+**页大小声明**：loader/preload 构建时按 16 KiB（`-Wl,-z,max-page-size=16384`）链接；这是
+arm64 设备（Android 15/16 的 16 KiB 页内核）的要求。x86_64 只跑 4 KiB 页的模拟器，
+`p_align=4096` 是正常值，既不能当作「不支持 16 KB」的证据，也不能反过来要求它 16 KiB 对齐。
 
 **验收**：`cargo test -p xtask`（`e_entry` 不变、入口 4 字节是 `b`、replay 含原指令、二次注入被拒）；
 真机 A/B 用同一个 glibc 程序分别跑原 loader 与打桩 loader。

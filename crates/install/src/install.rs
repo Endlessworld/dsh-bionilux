@@ -172,7 +172,12 @@ where
 }
 
 /// guest 家目录：升级时要跨 rootfs 版本保留的用户数据。
-const GUEST_HOME_DIRS: [&str; 2] = ["root", "home"];
+/// 升级时从旧 rootfs 搬走的目录。
+///
+/// `root`/`home` 是用户环境；`opt`、`usr/local` 是「用户自己装的东西」的常规落点；
+/// `etc/apt` 保存用户配的软件源（官方/镜像选择）。不搬 `/var`、`/usr`（除 local）、
+/// 其余 `/etc`——那些是 rootfs 自己的内容，混进来只会把新版本弄脏。
+const GUEST_HOME_DIRS: [&str; 5] = ["root", "home", "opt", "usr/local", "etc/apt"];
 
 /// 把旧槽位的 guest 家目录并进暂存 rootfs。
 ///
@@ -277,8 +282,15 @@ fn activate(staging: PathBuf, slot: &Path) -> Result<(), String> {
     }
     if let Err(error) = fs::rename(&staging, slot) {
         // 新目录没就位：把旧目录换回去，别留下一个空槽位。
-        if old.exists() {
-            let _ = fs::rename(&old, slot);
+        if old.exists()
+            && let Err(restore) = fs::rename(&old, slot)
+        {
+            // 回滚也失败：磁盘上现在是「旧目录叫 <slot>.old、槽位不存在」。
+            // 只在内存里报错的话，下次启动就没人知道东西在哪。
+            record_rollback_failure(
+                slot,
+                &format!("restore {} -> {}: {restore}", old.display(), slot.display()),
+            );
         }
         return Err(format!("启用新 runtime 失败: {error}"));
     }
@@ -292,6 +304,27 @@ fn activate(staging: PathBuf, slot: &Path) -> Result<(), String> {
     let _ = fs::remove_file(&resolv);
     let _ = fs::write(&resolv, "nameserver 8.8.8.8\nnameserver 1.1.1.1\n");
     Ok(())
+}
+
+/// 回滚失败必须留痕：日志追加到环境根目录的 `.rollback-failures.log`。
+///
+/// 它只用于事后排障，**不改变控制流**：写日志失败就静默（原始错误照旧抛给调用方）。
+fn record_rollback_failure(slot: &Path, detail: &str) {
+    let Some(root) = slot.parent() else {
+        return;
+    };
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("{at}\t{detail}\n");
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(".rollback-failures.log"))
+    {
+        let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+    }
 }
 
 /// 自检只看真实文件：启动器、preload、bash、glibc 解释器、共享 node。

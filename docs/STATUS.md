@@ -58,6 +58,10 @@
 - **需要 DSH 插件补**（不属于本仓库范围）：在 Android 侧提供一个 loopback DNS 转发
   （用 Bionic 的 `getaddrinfo` 解析，回填 guest 的 UDP 查询），guest 的 `/etc/resolv.conf`
   指向 `127.0.0.1`。`prepare-rootfs.sh --dns` 已为这条路径留好接口。
+- **已具备的注入通道（2026-12-06 补充）**：preload 支持 `BIONILUX_DNS_SERVERS`（逗号/空格分隔的
+  IPv4），直接覆盖 guest `/etc/resolv.conf` 里的服务器；调用方每次执行时传当前网络的 DNS 即可，
+  不必写盘。本仓不设置它；dsh-mobile-apk 也没有设置（安装时写死 `8.8.8.8`/`1.1.1.1`），
+  所以「换网后 DNS 依旧」是调用方行为，不是本仓的限制。
 
 ### 4.2 LD_PRELOAD 的覆盖边界（设计取舍）
 

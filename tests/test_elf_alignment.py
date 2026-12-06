@@ -18,15 +18,20 @@ checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
 
 
-def elf(bits=64, endian="<", machine=62, kind=3, segments=None):
+def elf(bits=64, endian="<", machine=62, kind=3, segments=None, dynamic=False):
     segments = segments if segments is not None else [(0, 0, 256, 256, 16384)]
+    count = len(segments) + (1 if dynamic else 0)
     ehsize, phsize = (64, 56) if bits == 64 else (52, 32)
     ident = b"\x7fELF" + bytes([2 if bits == 64 else 1, 1 if endian == "<" else 2, 1]) + bytes(9)
-    fields = (kind, machine, 1, 0, ehsize, 0, 0, ehsize, phsize, len(segments), 0, 0, 0)
+    fields = (kind, machine, 1, 0, ehsize, 0, 0, ehsize, phsize, count, 0, 0, 0)
     header = ident + struct.pack(endian + ("HHIQQQIHHHHHH" if bits == 64 else "HHIIIIIHHHHHH"), *fields)
     phdrs = b""
     for offset, vaddr, filesz, memsz, align in segments:
         values = (1, 5, offset, vaddr, 0, filesz, memsz, align) if bits == 64 else (1, offset, vaddr, 0, filesz, memsz, 5, align)
+        phdrs += struct.pack(endian + ("IIQQQQQQ" if bits == 64 else "IIIIIIII"), *values)
+    if dynamic:
+        # PT_DYNAMIC：只占一个程序头条目，内容不被本检查器读取。
+        values = (2, 6, 0, 0, 0, 0, 0, 8) if bits == 64 else (2, 0, 0, 0, 0, 0, 6, 8)
         phdrs += struct.pack(endian + ("IIQQQQQQ" if bits == 64 else "IIIIIIII"), *values)
     length = max([len(header + phdrs)] + [offset + filesz for offset, _, filesz, _, _ in segments])
     return (header + phdrs).ljust(length, b"\0")
@@ -116,6 +121,32 @@ class LayoutTests(unittest.TestCase):
     def test_data_and_relocatable_objects_are_not_runtime_elf(self):
         self.assertIsNone(inspect(b"not ELF"))
         self.assertIsNone(inspect(elf(kind=1)))
+
+
+class JniPolicyTests(unittest.TestCase):
+    """`--policy jni`：进 APK 被 Android linker 当共享库映射的对象。"""
+
+    def test_jni_accepts_elf64_dyn_with_pt_dynamic(self):
+        self.assertEqual(inspect(elf(dynamic=True), "jni")["errors"], [])
+
+    def test_jni_rejects_executable_and_missing_dynamic(self):
+        exec_errors = inspect(elf(kind=2, dynamic=True), "jni")["errors"]
+        self.assertTrue(any("ET_DYN" in error for error in exec_errors), exec_errors)
+        no_dynamic = inspect(elf(), "jni")["errors"]
+        self.assertTrue(any("PT_DYNAMIC" in error for error in no_dynamic), no_dynamic)
+        # android 档不管对象类型：guest 载荷里的 ET_EXEC 必须继续放行
+        self.assertEqual(inspect(elf(kind=2), "android")["errors"], [])
+
+    def test_jni_rejects_elf32(self):
+        errors = inspect(elf(bits=32, dynamic=True), "jni")["errors"]
+        self.assertTrue(any("ELF64" in error for error in errors), errors)
+
+    def test_jni_keeps_page_alignment_and_machine_rules(self):
+        data = elf(dynamic=True, segments=[(0, 0, 256, 256, 4096)])
+        self.assertTrue(any("p_align" in error for error in inspect(data, "jni")["errors"]))
+        self.assertEqual(inspect(elf(dynamic=True, machine=183), "jni", 183)["errors"], [])
+        wrong = inspect(elf(dynamic=True, machine=62), "jni", 183)["errors"]
+        self.assertTrue(any("machine" in error for error in wrong), wrong)
 
 
 class InventoryTests(unittest.TestCase):
