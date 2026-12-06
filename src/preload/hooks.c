@@ -345,7 +345,24 @@ static const char *bn_unrepresentable(const char *path) {
 // Rewrite `path` into `buf`, returning either `buf`, `path`, or a failure name.
 static const char *bn_map(const char *path, char *buf, size_t size) {
     const char *root = bn_rootfs();
-    if (!root || !path || !*path || bn_passthrough(path)) return path;
+    if (!root || !path || !*path) return path;
+
+    // Android denies read access to /proc/net/* for ordinary app domains
+    // (SELinux proc_net).  The same tables are readable through
+    // /proc/self/net/* for this process's own sockets, and that is what a
+    // developer shell actually wants: nginx, node or postgres started from
+    // the guest are this uid, so `ss`, `netstat` and `lsof -i` keep working
+    // instead of reporting EACCES.  Rewrite before the passthrough check,
+    // because /proc is otherwise handed to the kernel unchanged.
+    if (bn_under(path, "/proc/net")) {
+        const char *rest = path + strlen("/proc/net");
+        int n = snprintf(buf, size, "/proc/self/net%s", rest);
+        if (n <= 0 || (size_t)n >= size) return bn_unrepresentable(path);
+        DBG("map: %s -> %s (proc_net)\n", path, buf);
+        return buf;
+    }
+
+    if (bn_passthrough(path)) return path;
 
     char norm[PATH_MAX];
     // bn_normalize() truncates silently; a truncated guest path would alias a

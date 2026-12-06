@@ -160,7 +160,14 @@ case $cache_dir_real in
     *) die "cache directory escapes the rootfs: $cache_dir_real" ;;
 esac
 
-mkdir -p "$rootfs/tmp" 2>/dev/null || die "cannot create $rootfs/tmp"
+# coreutils' `mkdir -p` stats every path prefix, and the guest's fake root hides
+# /data, so creating an absolute physical path that way always fails inside a
+# guest.  chdir into the rootfs and create the relative path instead.
+mkdir_in_rootfs() {
+    ( cd "$rootfs" && mkdir -p "$1" ) 2>/dev/null
+}
+
+mkdir_in_rootfs tmp || die "cannot create $rootfs/tmp"
 lockdir="$rootfs/var/lock/bionilux-ldconfig.lock"
 
 tmp_conf=
@@ -180,7 +187,7 @@ if [ "$print_cache" = 1 ]; then
     exit $?
 fi
 
-mkdir -p "$rootfs/var/lock" 2>/dev/null || die "cannot create $rootfs/var/lock"
+mkdir_in_rootfs var/lock || die "cannot create $rootfs/var/lock"
 tries=0
 while ! mkdir "$lockdir" 2>/dev/null; do
     owner=$(cat "$lockdir/pid" 2>/dev/null || true)

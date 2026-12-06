@@ -199,7 +199,7 @@ for d in tmp var/tmp proc sys dev dev/shm root; do
         mkdir -p "$ROOTFS/$d"
     fi
 done
-for d in tmp var/tmp; do
+for d in tmp var/tmp dev/shm; do
     if [ "$VERIFY" = 1 ]; then
         [ "$(stat -c %a "$ROOTFS/$d")" = 1777 ] || {
             echo "NEEDS-FIX /$d must have mode 1777"; exit 1;
@@ -212,6 +212,27 @@ for d in tmp var/tmp; do
         chmod 1777 "$ROOTFS/$d"
     fi
 done
+
+# ── 3b. no init system ──────────────────────────────────────
+# Maintainer scripts call invoke-rc.d.  Without an init system it warns and
+# blocks, and `systemctl` does not exist at all.  policy-rc.d exiting 101 is
+# the documented way for a container to say "no service manager here", so
+# installs stay quiet and the host application owns service start/stop.
+if [ "$VERIFY" = 1 ]; then
+    [ -x "$ROOTFS/usr/sbin/policy-rc.d" ] || {
+        echo "NEEDS-FIX /usr/sbin/policy-rc.d missing"; exit 1;
+    }
+elif [ "$DRY" = 1 ]; then
+    echo "would install /usr/sbin/policy-rc.d (exit 101)"
+else
+    mkdir -p "$ROOTFS/usr/sbin"
+    cat > "$ROOTFS/usr/sbin/policy-rc.d" <<'EOF'
+#!/bin/sh
+# bionilux: the guest has no init system; the host starts services.
+exit 101
+EOF
+    chmod 0755 "$ROOTFS/usr/sbin/policy-rc.d"
+fi
 
 # ── 4. Android ldconfig divert ──────────────────────────────────────
 # libc-bin's dpkg trigger runs /usr/sbin/ldconfig -- a static binary the
