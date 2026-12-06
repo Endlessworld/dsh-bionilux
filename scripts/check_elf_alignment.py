@@ -8,6 +8,10 @@ permissions, APK ZIP alignment and real device execution remain separate gates).
 Release policy scans ARM64 guest payloads for 16384-byte kernels, x86_64 emulator
 payloads for 4096-byte kernels; both own launcher/preload build contracts use
 16384-byte declared alignment. The x86_64 guest scan is not a 16KB support claim.
+
+The `jni` policy adds the shared-object contract on top of the alignment rules:
+the object is mapped by Android's linker straight out of the APK, so it must be
+ELF64 ET_DYN and carry a PT_DYNAMIC segment. Guest payloads must not use it.
 """
 
 import argparse
@@ -28,6 +32,7 @@ def inspect_elf(stream, size, name, policy="android", page_size=16384, machine=N
         return None
     errors = []
     record = {"path": name, "policy": policy, "loads": [], "errors": errors}
+    dynamic = False
     try:
         if len(ident) != 16 or ident[4] not in (1, 2) or ident[5] not in (1, 2) or ident[6] != 1:
             raise ValueError("invalid ELF identification")
@@ -59,6 +64,8 @@ def inspect_elf(stream, size, name, policy="android", page_size=16384, machine=N
             if len(raw) != phentsize:
                 raise ValueError("truncated program header")
             values = struct.unpack(endian + ("IIQQQQQQ" if bits == 64 else "IIIIIIII"), raw)
+            if values[0] == 2:
+                dynamic = True
             if values[0] != 1:
                 continue
             if bits == 64:
@@ -74,10 +81,19 @@ def inspect_elf(stream, size, name, policy="android", page_size=16384, machine=N
                 errors.append(f"PT_LOAD[{index}] invalid declared alignment/congruence")
             if (vaddr - offset) % page_size:
                 errors.append(f"PT_LOAD[{index}] offset/vaddr not congruent modulo {page_size}")
-            if policy == "android" and align < page_size:
+            if policy in ("android", "jni") and align < page_size:
                 errors.append(f"PT_LOAD[{index}] p_align {align} < {page_size}")
         if not record["loads"]:
             errors.append("runtime ELF has no PT_LOAD segments")
+        if policy == "jni":
+            # Android's linker maps these straight out of the APK: without ET_DYN and a
+            # PT_DYNAMIC segment the object cannot be loaded as a shared library.
+            if bits != 64:
+                errors.append(f"jni object is ELF{bits}, must be ELF64")
+            if kind != 3:
+                errors.append(f"e_type {kind} is not ET_DYN(3)")
+            if not dynamic:
+                errors.append("missing PT_DYNAMIC (not loadable as a shared object)")
     except (ValueError, struct.error, OSError) as error:
         errors.append(str(error))
     return record
@@ -126,7 +142,7 @@ def scan_path(path, policy, page_size, machine):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="+", type=Path)
-    parser.add_argument("--policy", choices=("android", "guest"), required=True)
+    parser.add_argument("--policy", choices=("android", "guest", "jni"), required=True)
     parser.add_argument("--page-size", type=int, default=16384)
     parser.add_argument("--machine", choices=tuple(MACHINES))
     parser.add_argument("--report", type=Path)

@@ -445,6 +445,12 @@ jobs:
           python3 scripts/check_elf_alignment.py --policy android --machine "$ARCH" \
             --report "$reports/backend-$ARCH.json" \
             "$stage/bionilux-$ARCH" "$stage/libbionilux_preload-$ARCH.so" || failed=1
+          # The APK ships this loader in jniLibs and Android's linker maps it as a shared
+          # object: require ET_DYN + PT_DYNAMIC on top of the alignment rules.
+          python3 scripts/check_elf_alignment.py --policy jni --machine "$ARCH" \
+            --page-size "$GUEST_PAGE_SIZE" \
+            --report "$reports/loader-$ARCH.json" \
+            "$stage/bionilux-loader-$ARCH.so" || failed=1
           # Inspect every ET_EXEC/ET_DYN by ELF magic, not just .so names.
           # Low p_align alone is not a glibc failure: segment congruence is checked
           # for APK loader, rootfs, Node and backend at the target kernel page size.

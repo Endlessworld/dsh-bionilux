@@ -1,3 +1,9 @@
+## 0.13.0
+
+- **新增 `--policy jni`**（`scripts/check_elf_alignment.py`）：loader 这类要被 Android linker 从 APK 直接映射的对象，除了 `PT_LOAD.p_align` 之外还必须满足 ELF64 小端、`e_type=ET_DYN`、至少一个 `PT_DYNAMIC`。`debug-build.yml` 对 `bionilux-loader-<arch>.so` 跑了这一档（arm64 16384 / x86_64 4096），`release.yml` 复用该 workflow，所以发布资产必然过门禁。真实产物已验证：两个 ABI 的 loader 通过，proot 的 ET_EXEC loader 与强套 16 KiB 的 x86_64 loader 被拒。
+- **升级保留范围扩到用户资产**（`crates/install`）：`GUEST_HOME_DIRS` 从 `root`/`home` 扩成 `root`/`home`/`opt`/`usr/local`/`etc/apt`。此前 update 之后用户 `apt install` 的包与镜像选择会丢；现在只搬这五个目录，其余（`/var`、`/usr` 其余、`/etc` 其余）仍以新 rootfs 为准。
+- **回滚失败留痕**（`crates/install`）：`activate()` 把旧槽位换回时失败，追加一条 `<env_root>/.rollback-failures.log`（写日志失败静默，不改变控制流）。否则磁盘上「旧目录叫 `<slot>.old`、槽位不存在」的状态只在内存里出现过一次。
+- **文档收敛**：`docs/ROOTFS.md` 的 stub 平台范围改为「两个 ABI 都已实现、默认注入；x86_64 无真机验收」，并写明页大小声明的适用范围（arm64 16 KiB 是设备要求，x86_64 的 `p_align=4096` 是正常值）；`docs/STATUS.md` 补记 `BIONILUX_DNS_SERVERS` 覆盖通道（调用方行为，本仓不设置）。
 ## 修复
 
 - **loader 注入 SIGSYS 入口 stub**（`cargo xtask loader`）：Android app 域的 seccomp 会把 glibc 装载期的系统调用变成 `SIGSYS`，进程在 `main()` 之前就被打死。此前只能靠 `run_traced()` 的 ptrace 盯住 launcher 自己的进程树；不经 launcher、直接用 loader 启动的 glibc 程序完全裸奔。现在 loader 在 `e_entry` 处被写入一条分支，进 stub 装好 `SIGSYS` handler 后再执行原首指令、回到 `e_entry+4`；`e_entry` 字段本身与 phdr 表一律不改（改 `e_entry` 会让 `<loader> prog` 这种形式 SIGSEGV）。真机 A/B：原版 loader 装载 glibc 程序 `RC=159`（128+SIGSYS），打桩后 `RC=0`。x86_64 暂不注入（需指令长度解码搬移首指令）。
