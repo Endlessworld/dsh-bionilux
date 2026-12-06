@@ -1,7 +1,12 @@
 name: Draft release
-run-name: Draft ${{ inputs.tag }} (${{ inputs.source_ref || github.ref_name }})
+run-name: Release ${{ inputs.tag || github.ref_name }} (${{ inputs.source_ref || github.ref_name }})
 
 on:
+  # Pushing the release tag is the normal path: the tag names the version, so a
+  # manual dispatch of the same workflow only exists for re-runs and dry runs.
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -25,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: draft-release-${{ inputs.tag }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -38,18 +43,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.sha }}
+          ref: ${{ inputs.source_ref || github.ref }}
           fetch-depth: 0
           persist-credentials: false
       - name: Validate tag and exact source commit
         id: identity
         env:
-          BUILD_TAG: ${{ inputs.tag }}
+          BUILD_TAG: ${{ inputs.tag || github.ref_name }}
         run: python3 scripts/release_metadata.py identity --release --output BUILD_INFO.json
       - name: Resolve notes.md without evaluating its contents
         env:
           NOTES_CONTENT: ${{ inputs.notes }}
-          NOTES_FILE: ${{ inputs.notes_file }}
+          NOTES_FILE: ${{ inputs.notes_file || 'notes.md' }}
         run: python3 scripts/release_metadata.py notes --output resolved-notes.md
       - name: Refuse an existing release or a tag pointing at another commit
         env:
@@ -128,12 +133,25 @@ jobs:
             exit 1
           fi
           python3 scripts/check_release_tag.py
+          # A pushed tag ships: the checks above already pinned the commit, the
+          # tag name and every checksum, and the app needs a downloadable
+          # release. A manual dispatch stays a draft so a reviewer looks first.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            visibility=--latest
+            want=published
+          else
+            visibility=--draft
+            want=draft
+          fi
           gh release create "$RELEASE_TAG" target/release-assets/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$SOURCE_SHA" \
             --title "Linux runtime $RELEASE_TAG" \
-            --draft \
+            "$visibility" \
             --notes-file target/draft-request/resolved-notes.md
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --json isDraft,url --jq 'if .isDraft then .url else error("Release is not a draft") end' \
-            >> "$GITHUB_STEP_SUMMARY"
+            --json isDraft --jq 'if .isDraft then "draft" else "published" end' \
+            > "$RUNNER_TEMP/visibility"
+          test "$(cat "$RUNNER_TEMP/visibility")" = "$want"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
